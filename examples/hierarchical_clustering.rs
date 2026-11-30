@@ -7,7 +7,8 @@ use std::env;
 use std::process::ExitCode;
 
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SuperKMeans, TicToc, make_blobs,
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
+    TicToc, make_blobs,
 };
 
 fn print_usage(program: &str) {
@@ -50,6 +51,9 @@ fn main() -> ExitCode {
         target_leaf_size,
         ..Default::default()
     };
+    // A model computes on the calling thread unless told otherwise. This one
+    // gets a pool of its own, with a thread per available CPU.
+    cfg.base.parallelism = Parallelism::available();
     cfg.base.verbose = env::var("SUPERKMEANS_VERBOSE").is_ok();
     let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
 

@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use superkmeans::distance::l2_squared;
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SuperKMeans, TicToc, Vectors,
-    make_blobs,
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
+    TicToc, Vectors, make_blobs,
 };
 
 const COHERE_N: usize = 10_000_000;
@@ -81,7 +81,10 @@ fn main() {
         None => {
             println!("dataset: synthetic blobs (Cohere dump not found)");
             let d = 768;
-            (make_blobs(n + n_queries, d, 200, true, 1.0, 10.0, 42), d)
+            // `make_blobs` fans out only from inside a pool: here, Rayon's
+            // global one, which the rest of this harness uses too.
+            let blobs = rayon::scope(|_| make_blobs(n + n_queries, d, 200, true, 1.0, 10.0, 42));
+            (blobs, d)
         }
     };
     let (base, queries) = all.split_at(n * d);
@@ -113,6 +116,7 @@ fn main() {
         ..Default::default()
     };
     cfg.base.suppress_warnings = true;
+    cfg.base.parallelism = Parallelism::available();
 
     println!("training on {n_train} rows (stride {stride}, leaf cap {leaf_size})...");
     let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);

@@ -20,6 +20,7 @@ use std::ops::Range;
 use crate::common::HIERARCHICAL_PRUNER_INITIAL_THRESHOLD;
 use crate::dataset::{Contiguous, Dataset};
 use crate::matrix::Matrix;
+use crate::parallelism::Exec;
 use crate::superkmeans::{SuperKMeans, SuperKMeansConfig, SuperKMeansIterationStats};
 use crate::utils::{normalize_rows_l2_sequential, squared_norms};
 
@@ -27,6 +28,8 @@ use crate::utils::{normalize_rows_l2_sequential, squared_norms};
 #[derive(Clone, Debug)]
 pub struct HierarchicalSuperKMeansConfig {
     /// Settings for the k-means run performed at each split.
+    /// [`SuperKMeansConfig::parallelism`] is where the whole model computes:
+    /// the calling thread by default.
     pub base: SuperKMeansConfig,
     /// Target training points per leaf cluster, enforced as a hard cap.
     /// Clusters larger than this size are split recursively.
@@ -144,7 +147,8 @@ struct Child {
 /// [`HierarchicalSuperKMeansConfig::target_leaf_size`].
 ///
 /// One model trains any number of samples: every method takes `&self`, and
-/// every split runs on the same [`SuperKMeans`].
+/// every split runs on the same [`SuperKMeans`], which computes where
+/// [`SuperKMeansConfig::parallelism`] says.
 ///
 /// ```no_run
 /// use superkmeans::{HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix};
@@ -184,7 +188,8 @@ impl HierarchicalSuperKMeansResult {
 }
 
 impl HierarchicalSuperKMeans {
-    /// Build a trainer with [`HierarchicalSuperKMeansConfig::default`].
+    /// Build a trainer with [`HierarchicalSuperKMeansConfig::default`], which
+    /// computes on the calling thread.
     pub fn new(dimensionality: usize) -> Self {
         Self::with_config(dimensionality, HierarchicalSuperKMeansConfig::default())
     }
@@ -193,7 +198,8 @@ impl HierarchicalSuperKMeans {
     ///
     /// # Panics
     ///
-    /// Panics if `target_leaf_size`, `iters_meso`, or `iters_fine` is zero.
+    /// Panics if `target_leaf_size`, `iters_meso`, or `iters_fine` is zero, or
+    /// as [`SuperKMeans::with_config`] does.
     pub fn with_config(dimensionality: usize, config: HierarchicalSuperKMeansConfig) -> Self {
         assert!(
             config.target_leaf_size >= 1,
@@ -229,9 +235,10 @@ impl HierarchicalSuperKMeans {
                 "hierarchical train needs one contiguous block; stream with train_meso and train_meso_cluster"
             );
         };
-        self.with_rows(block, |rows, scratch| {
+        self.with_rows(block, |rows, scratch, exec| {
             let mut iteration_stats = HierarchicalSuperKMeansIterationStats::default();
-            let (centroids, cluster_sizes) = self.cluster(rows, scratch, &mut iteration_stats);
+            let (centroids, cluster_sizes) =
+                self.cluster(rows, scratch, &mut iteration_stats, exec);
 
             if self.skm.config().verbose {
                 println!(
@@ -242,19 +249,19 @@ impl HierarchicalSuperKMeans {
             }
 
             HierarchicalSuperKMeansResult {
-                centroids: self.skm.output_centroids(centroids),
+                centroids: self.skm.output_centroids(centroids, exec),
                 cluster_sizes,
                 iteration_stats,
             }
         })
     }
 
-    /// Run `body` on the model's thread pool, over the block's rows in the
+    /// Run `body` where the model computes, over the block's rows in the
     /// pruning domain, with their norms and input positions.
     fn with_rows<R: Send>(
         &self,
         block: Contiguous<'_>,
-        body: impl FnOnce(&mut Subset<'_>, &mut PartitionScratch) -> R + Send,
+        body: impl FnOnce(&mut Subset<'_>, &mut PartitionScratch, Exec) -> R + Send,
     ) -> R {
         let d = self.skm.d();
         let n = block.as_matrix().n();
@@ -262,16 +269,16 @@ impl HierarchicalSuperKMeans {
         assert!(n > 0, "n must be positive");
         assert!(u32::try_from(n).is_ok(), "n must fit in u32");
 
-        self.skm.install(|| {
-            self.skm.with_rotated(block, |data| {
-                let mut norms = squared_norms(data, n, d);
+        self.skm.compute(|exec| {
+            self.skm.with_rotated(block, exec, |data| {
+                let mut norms = squared_norms(data, n, d, exec);
                 let mut ids: Vec<u32> = (0..n as u32).collect();
                 let mut rows = Subset {
                     data,
                     norms: &mut norms,
                     ids: &mut ids,
                 };
-                body(&mut rows, &mut PartitionScratch::new(n, d))
+                body(&mut rows, &mut PartitionScratch::new(n, d), exec)
             })
         })
     }
@@ -366,7 +373,7 @@ impl HierarchicalSuperKMeans {
                 "train_meso_cluster needs one contiguous block; stream the meso split with train_meso"
             );
         };
-        self.with_rows(block, |rows, scratch| {
+        self.with_rows(block, |rows, scratch, exec| {
             let n = rows.len();
             let meso = Child {
                 range: 0..n,
@@ -377,7 +384,15 @@ impl HierarchicalSuperKMeans {
             let mut stats = HierarchicalSuperKMeansIterationStats::default();
             let mut centroids = Vec::new();
             let mut sizes = Vec::new();
-            self.split_to_leaves(rows, meso, scratch, &mut stats, &mut centroids, &mut sizes);
+            self.split_to_leaves(
+                rows,
+                meso,
+                scratch,
+                &mut stats,
+                &mut centroids,
+                &mut sizes,
+                exec,
+            );
 
             let mut offsets = Vec::with_capacity(sizes.len() + 1);
             offsets.push(0);
@@ -385,7 +400,7 @@ impl HierarchicalSuperKMeans {
                 offsets.push(offsets.last().unwrap() + size as usize);
             }
             FineClusters {
-                centroids: self.skm.output_centroids(centroids),
+                centroids: self.skm.output_centroids(centroids, exec),
                 offsets,
                 order: rows.ids.to_vec(),
                 stats: stats.local_runs,
@@ -403,14 +418,15 @@ impl HierarchicalSuperKMeans {
         rows: &mut Subset<'_>,
         scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
+        exec: Exec,
     ) -> (Vec<f32>, Vec<u32>) {
         assert!(rows.len() > 0, "cluster requires a non-empty sample");
         let mut centroids = Vec::new();
         let mut sizes = Vec::new();
-        let meso_children = self.split_meso(rows, scratch, stats);
+        let meso_children = self.split_meso(rows, scratch, stats, exec);
         stats.meso_clusters = meso_children.len();
         for meso in meso_children {
-            self.split_to_leaves(rows, meso, scratch, stats, &mut centroids, &mut sizes);
+            self.split_to_leaves(rows, meso, scratch, stats, &mut centroids, &mut sizes, exec);
         }
         (centroids, sizes)
     }
@@ -424,6 +440,7 @@ impl HierarchicalSuperKMeans {
         rows: &mut Subset<'_>,
         scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
+        exec: Exec,
     ) -> Vec<Child> {
         let n = rows.len();
         let k_meso = self.meso_clusters(n);
@@ -434,7 +451,7 @@ impl HierarchicalSuperKMeans {
                 depth: 0,
             }];
         }
-        self.split_node(rows, 0..n, k_meso, self.iters_meso, 0, scratch, stats)
+        self.split_node(rows, 0..n, k_meso, self.iters_meso, 0, scratch, stats, exec)
     }
 
     /// Split `meso` until every leaf has at most `target_leaf_size` rows, appending
@@ -448,6 +465,7 @@ impl HierarchicalSuperKMeans {
         stats: &mut HierarchicalSuperKMeansIterationStats,
         centroids: &mut Vec<f32>,
         sizes: &mut Vec<u32>,
+        exec: Exec,
     ) {
         let mut leaves = Vec::new();
         let mut queue = VecDeque::from([meso]);
@@ -474,6 +492,7 @@ impl HierarchicalSuperKMeans {
                 node.depth + 1,
                 scratch,
                 stats,
+                exec,
             );
             if node.depth > 0 {
                 stats.resplit_children += children.len();
@@ -502,10 +521,13 @@ impl HierarchicalSuperKMeans {
         child_depth: usize,
         scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
+        exec: Exec,
     ) -> Vec<Child> {
         let d = self.skm.d();
         let mut node = rows.slice(range.clone());
-        let run = self.skm.train_rotated(node.data, node.norms, k, iters);
+        let run = self
+            .skm
+            .train_rotated(node.data, node.norms, k, iters, exec);
         stats.local_runs.extend(run.stats);
         let split_centroids = run.horizontal_centroids;
         let (offsets, repaired) = partition_and_repair(&mut node, &run.assignments, k, scratch);
@@ -766,8 +788,8 @@ impl PartitionScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IterDataset;
     use crate::utils::make_blobs;
+    use crate::{IterDataset, Parallelism};
 
     fn assert_close(got: &[f32], expected: &[f32]) {
         assert_eq!(got.len(), expected.len());
@@ -794,11 +816,24 @@ mod tests {
     }
 
     #[test]
-    fn the_base_config_sizes_the_pool() {
+    fn the_base_config_says_where_the_model_computes() {
+        let pool_size = |kmeans: &HierarchicalSuperKMeans| {
+            kmeans.skm.compute(|exec| {
+                let pool_size = rayon::current_thread_index().map(|_| rayon::current_num_threads());
+                (exec, pool_size)
+            })
+        };
+        assert_eq!(
+            pool_size(&HierarchicalSuperKMeans::new(8)),
+            (Exec::Sequential, None)
+        );
+
         let mut cfg = config(50);
-        cfg.base.n_threads = 3;
-        let kmeans = HierarchicalSuperKMeans::with_config(8, cfg);
-        assert_eq!(kmeans.skm.install(rayon::current_num_threads), 3);
+        cfg.base.parallelism = Parallelism::threads(3);
+        assert_eq!(
+            pool_size(&HierarchicalSuperKMeans::with_config(8, cfg)),
+            (Exec::Parallel, Some(3))
+        );
     }
 
     #[test]
@@ -1228,7 +1263,7 @@ mod tests {
         cfg.base.data_already_rotated = true;
         let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
 
-        let mut norms = squared_norms(&data, n, d);
+        let mut norms = squared_norms(&data, n, d, Exec::Sequential);
         let mut ids: Vec<u32> = (0..n as u32).collect();
         let mut rows = Subset {
             data: &mut data,
@@ -1240,6 +1275,7 @@ mod tests {
             &mut rows,
             &mut scratch,
             &mut HierarchicalSuperKMeansIterationStats::default(),
+            Exec::Sequential,
         );
 
         let mut start = 0usize;
@@ -1269,7 +1305,7 @@ mod tests {
         let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
 
         let mut data = input.clone();
-        let mut norms = squared_norms(&data, n, d);
+        let mut norms = squared_norms(&data, n, d, Exec::Sequential);
         let mut ids: Vec<u32> = (0..n as u32).collect();
         let mut rows = Subset {
             data: &mut data,
@@ -1281,6 +1317,7 @@ mod tests {
             &mut rows,
             &mut scratch,
             &mut HierarchicalSuperKMeansIterationStats::default(),
+            Exec::Sequential,
         );
 
         assert_eq!(sizes.iter().sum::<u32>() as usize, n);

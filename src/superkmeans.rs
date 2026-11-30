@@ -1,8 +1,11 @@
 //! Core SuperKMeans algorithm: BLAS+pruning k-means.
 
+use std::sync::Arc;
+
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Uniform};
+use rayon::ThreadPool;
 
 use crate::adsampling::ADSamplingPruner;
 use crate::batch;
@@ -13,6 +16,7 @@ use crate::common::{
 use crate::dataset::{self, Contiguous, Dataset};
 use crate::layout;
 use crate::matrix::Matrix;
+use crate::parallelism::{Exec, Parallelism};
 use crate::utils::{
     accumulate_rows_by_assignment, centroid_shift, mean_rows_by_count, normalize_rows_l2,
     squared_norms, squared_norms_partial, sum_rows_by_assignment,
@@ -25,13 +29,15 @@ use crate::utils::{
 #[derive(Clone, Debug)]
 pub struct SuperKMeansConfig {
     pub iters: u32,
-    /// Size of the thread pool each model owns. Every [`SuperKMeans`] and
-    /// [`HierarchicalSuperKMeans`](crate::HierarchicalSuperKMeans) method runs
-    /// its parallel work there, so a model never uses more threads than this.
+    /// Where the model computes. The default is the calling thread: the model
+    /// starts no threads and never enters a Rayon pool.
     ///
-    /// `0` takes Rayon's default: `RAYON_NUM_THREADS`, or one thread per
-    /// logical CPU.
-    pub n_threads: u32,
+    /// [`Parallelism::Threads`] gives the model a pool of its own and
+    /// [`Parallelism::Pool`] shares one the caller built. Every [`SuperKMeans`]
+    /// and [`HierarchicalSuperKMeans`](crate::HierarchicalSuperKMeans) method
+    /// then runs its parallel work on that pool, so a model never keeps more
+    /// threads busy than the pool has. The result is the same in every mode.
+    pub parallelism: Parallelism,
     pub seed: u64,
     pub use_blas_only: bool,
     pub tol: f32,
@@ -58,7 +64,7 @@ impl Default for SuperKMeansConfig {
     fn default() -> Self {
         Self {
             iters: 10,
-            n_threads: 0,
+            parallelism: Parallelism::Sequential,
             seed: 42,
             use_blas_only: false,
             tol: 1.0e-4,
@@ -145,13 +151,16 @@ pub struct ClusterBalanceStats {
 /// `&self` and returns a [`SuperKMeansResult`], so one model clusters any
 /// number of datasets and cluster counts, from several threads at once.
 ///
-/// The model also owns a thread pool of [`SuperKMeansConfig::n_threads`]
-/// threads. Its methods run their parallel work there and nowhere else, so
-/// concurrent callers share that many threads between them.
+/// The model computes where [`SuperKMeansConfig::parallelism`] says. By
+/// default that is the calling thread, so each caller keeps one core busy.
+/// Given a pool, its methods run their parallel work there and nowhere else,
+/// so concurrent callers share that pool's threads between them.
 pub struct SuperKMeans {
     d: usize,
     config: SuperKMeansConfig,
-    pool: rayon::ThreadPool,
+    /// The pool the model computes on. Without one it computes on the
+    /// calling thread.
+    pool: Option<Arc<ThreadPool>>,
     pruner: ADSamplingPruner,
     vertical_d: usize,
     horizontal_d: usize,
@@ -211,10 +220,19 @@ pub(crate) struct Run<'a> {
 /// Vectors and centroids must share the same coordinate space. This uses exact,
 /// unpruned nearest-neighbor search and does not build a rotation matrix.
 ///
+/// Like every model-less function here, it runs as [`Exec::current`] says: on
+/// the calling thread, or across the Rayon pool that thread is in, as inside
+/// [`ThreadPool::install`]. The assignments are the same either way.
+///
 /// # Panics
 ///
 /// Panics if the two matrices have different dimensionality.
 pub fn assign(vectors: Matrix<'_>, centroids: Matrix<'_>) -> Vec<u32> {
+    nearest_centroids(vectors, centroids, Exec::current())
+}
+
+/// [`assign`], run as `exec` says.
+fn nearest_centroids(vectors: Matrix<'_>, centroids: Matrix<'_>, exec: Exec) -> Vec<u32> {
     assert_eq!(
         vectors.d(),
         centroids.d(),
@@ -225,8 +243,8 @@ pub fn assign(vectors: Matrix<'_>, centroids: Matrix<'_>) -> Vec<u32> {
     let d = vectors.d();
     let mut result_assignments = vec![0_u32; n_vectors];
     let mut result_distances = vec![0.0_f32; n_vectors];
-    let vector_norms = squared_norms(vectors.as_slice(), n_vectors, d);
-    let centroid_norms = squared_norms(centroids.as_slice(), n_centroids, d);
+    let vector_norms = squared_norms(vectors.as_slice(), n_vectors, d, exec);
+    let centroid_norms = squared_norms(centroids.as_slice(), n_centroids, d, exec);
     let mut buf = Vec::new();
     batch::find_nearest_neighbor(
         vectors.as_slice(),
@@ -239,6 +257,7 @@ pub fn assign(vectors: Matrix<'_>, centroids: Matrix<'_>) -> Vec<u32> {
         &mut result_assignments,
         &mut result_distances,
         &mut buf,
+        exec,
     );
     result_assignments
 }
@@ -271,6 +290,17 @@ pub fn assign_soar_replicas(
     lambda: f32,
     replicas: usize,
 ) -> (Vec<u32>, Vec<u32>) {
+    soar_replicas(vectors, centroids, lambda, replicas, Exec::current())
+}
+
+/// [`assign_soar_replicas`], run as `exec` says.
+fn soar_replicas(
+    vectors: Matrix<'_>,
+    centroids: Matrix<'_>,
+    lambda: f32,
+    replicas: usize,
+    exec: Exec,
+) -> (Vec<u32>, Vec<u32>) {
     assert_eq!(
         vectors.d(),
         centroids.d(),
@@ -286,13 +316,14 @@ pub fn assign_soar_replicas(
         n_vectors,
         n_centroids,
         d,
-        &squared_norms(vectors.as_slice(), n_vectors, d),
-        &squared_norms(centroids.as_slice(), n_centroids, d),
+        &squared_norms(vectors.as_slice(), n_vectors, d, exec),
+        &squared_norms(centroids.as_slice(), n_centroids, d, exec),
         lambda,
         replicas,
         &mut primary,
         &mut secondary,
         &mut Vec::new(),
+        exec,
     );
     (primary, secondary)
 }
@@ -303,6 +334,8 @@ pub fn assign_soar_replicas(
 /// [`assign_soar_replicas`] over the row's `candidates` nearest non-primary centroids, so it costs
 /// `candidates · d` multiply-adds per row whatever the centroid count. With every centroid a
 /// candidate, the output is [`assign_soar_replicas`]'s up to cost ties within float rounding.
+///
+/// Like [`assign`], it runs on the calling thread, or across the Rayon pool that thread is in.
 pub struct SoarAssigner<'a> {
     centroids: Matrix<'a>,
     norms: Vec<f32>,
@@ -326,7 +359,12 @@ impl<'a> SoarAssigner<'a> {
         candidates: usize,
     ) -> Self {
         assert!(replicas > 0);
-        let norms = squared_norms(centroids.as_slice(), centroids.n(), centroids.d());
+        let norms = squared_norms(
+            centroids.as_slice(),
+            centroids.n(),
+            centroids.d(),
+            Exec::current(),
+        );
         Self {
             centroids,
             norms,
@@ -352,9 +390,10 @@ impl<'a> SoarAssigner<'a> {
         );
         let n_vectors = vectors.n();
         let n_centroids = self.centroids.n();
+        let exec = Exec::current();
         if self.replicas < 2 || n_centroids < 2 {
             // No secondary is possible: the nearest centroid alone.
-            return assign_soar_replicas(vectors, self.centroids, self.lambda, self.replicas);
+            return soar_replicas(vectors, self.centroids, self.lambda, self.replicas, exec);
         }
         let mut primary = vec![0_u32; n_vectors];
         let mut secondary = vec![u32::MAX; n_vectors * (self.replicas - 1)];
@@ -364,20 +403,22 @@ impl<'a> SoarAssigner<'a> {
             n_vectors,
             n_centroids,
             d,
-            &squared_norms(vectors.as_slice(), n_vectors, d),
+            &squared_norms(vectors.as_slice(), n_vectors, d, exec),
             &self.norms,
             self.lambda,
             self.replicas,
             self.candidates,
             &mut primary,
             &mut secondary,
+            exec,
         );
         (primary, secondary)
     }
 }
 
 impl SuperKMeans {
-    /// A model with [`SuperKMeansConfig::default`].
+    /// A model with [`SuperKMeansConfig::default`], which computes on the
+    /// calling thread.
     pub fn new(dimensionality: usize) -> Self {
         Self::with_config(dimensionality, SuperKMeansConfig::default())
     }
@@ -385,7 +426,9 @@ impl SuperKMeans {
     /// # Panics
     ///
     /// Panics if `dimensionality` or [`SuperKMeansConfig::iters`] is zero, or
-    /// the thread pool cannot start.
+    /// the operating system refuses the threads [`Parallelism::Threads`] asks
+    /// for. A caller that has to survive that builds the pool itself and
+    /// passes [`Parallelism::Pool`].
     pub fn with_config(dimensionality: usize, config: SuperKMeansConfig) -> Self {
         Self::with_pruning_threshold(dimensionality, config, PRUNER_INITIAL_THRESHOLD)
     }
@@ -403,13 +446,9 @@ impl SuperKMeans {
             config.unrotate_centroids = false;
         }
         let split = layout::get_dimension_split(dimensionality);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(config.n_threads as usize)
-            .build()
-            .expect("failed to start the SuperKMeans thread pool");
         Self {
             d: dimensionality,
-            pool,
+            pool: config.parallelism.pool(),
             pruner: ADSamplingPruner::new(dimensionality, threshold, config.seed),
             config,
             vertical_d: split.vertical_d,
@@ -433,7 +472,7 @@ impl SuperKMeans {
     /// A [`Matrix`] or [`Vectors`](crate::Vectors) is trained in memory, and an
     /// owned [`Vectors`](crate::Vectors) is rotated in place. Any other
     /// [`Dataset`] is scanned on the calling thread, and each batch it yields
-    /// is clustered on the model's pool.
+    /// is clustered where the model computes.
     ///
     /// ```
     /// use superkmeans::{IterDataset, Matrix, SuperKMeans, make_blobs};
@@ -469,16 +508,16 @@ impl SuperKMeans {
     ) -> Result<SuperKMeansResult, D::Error> {
         assert!(n_clusters > 0, "n_clusters must be positive");
         let run = match data.contiguous() {
-            Some(block) => self.install(|| self.train_block(block, n_clusters)),
+            Some(block) => self.compute(|exec| self.train_block(block, n_clusters, exec)),
             None => self.train_stream(data, n_clusters, self.config.iters, self.rotates())?,
         };
-        Ok(self.install(|| {
+        Ok(self.compute(|exec| {
             let rotated_centroids = self
                 .config
                 .unrotate_centroids
                 .then(|| run.horizontal_centroids.clone());
             SuperKMeansResult {
-                centroids: self.output_centroids(run.horizontal_centroids),
+                centroids: self.output_centroids(run.horizontal_centroids, exec),
                 assignments: run.assignments,
                 cluster_sizes: run.cluster_sizes,
                 iteration_stats: run.stats,
@@ -487,17 +526,35 @@ impl SuperKMeans {
         }))
     }
 
-    /// Run `op` on the model's thread pool.
+    /// Run `op` where the model computes, and tell it how to run its loops:
+    /// on the model's pool (fanning out across it when it has more than one
+    /// thread, or running kernels sequentially on a one-thread pool to avoid
+    /// fork-join overhead while still serializing concurrent callers onto that
+    /// pool), or directly on the calling thread for a sequential model.
+    ///
+    /// This is the one place the model hands out [`Exec::Parallel`], and it
+    /// does so from inside its own pool. Everything the model computes takes
+    /// the [`Exec`] it was handed here, so none of it can reach another pool.
     ///
     /// The public methods wrap their work in this. The crate-private ones
     /// expect their caller to, except [`Self::train_stream`]: a scan has to
     /// stay on the caller's thread, so it moves only the work on each batch.
-    pub(crate) fn install<R: Send>(&self, op: impl FnOnce() -> R + Send) -> R {
-        self.pool.install(op)
+    pub(crate) fn compute<R: Send>(&self, op: impl FnOnce(Exec) -> R + Send) -> R {
+        match &self.pool {
+            Some(pool) => {
+                let exec = if pool.current_num_threads() > 1 {
+                    Exec::Parallel
+                } else {
+                    Exec::Sequential
+                };
+                pool.install(|| op(exec))
+            }
+            None => op(Exec::Sequential),
+        }
     }
 
     /// Lloyd over one contiguous block, seeded with a Forgy sample of its rows.
-    fn train_block(&self, block: Contiguous<'_>, k: usize) -> Run<'_> {
+    fn train_block(&self, block: Contiguous<'_>, k: usize, exec: Exec) -> Run<'_> {
         let d = self.d;
         let sample = block.as_matrix();
         let n = sample.n();
@@ -510,10 +567,10 @@ impl SuperKMeans {
         }
 
         let seeds = forgy_sample(sample.as_slice(), n, k, d, self.config.seed);
-        let seeds = self.to_pruning_domain(&seeds, k, self.rotates());
-        self.with_rotated(block, |rows| {
+        let seeds = self.to_pruning_domain(&seeds, k, self.rotates(), exec);
+        self.with_rotated(block, exec, |rows| {
             let mut run = Run::new(self, k, n, self.config.iters, seeds);
-            run.fit_rows(rows, squared_norms(rows, n, d));
+            run.fit_rows(rows, squared_norms(rows, n, d, exec), exec);
             run
         })
     }
@@ -526,11 +583,12 @@ impl SuperKMeans {
         norms: &[f32],
         k: usize,
         iters: u32,
+        exec: Exec,
     ) -> Run<'_> {
         let n = norms.len();
         let seeds = forgy_sample(rows, n, k, self.d, self.config.seed);
         let mut run = Run::new(self, k, n, iters, seeds);
-        run.fit_rows(rows, norms.to_vec());
+        run.fit_rows(rows, norms.to_vec(), exec);
         run
     }
 
@@ -545,7 +603,7 @@ impl SuperKMeans {
     ) -> Result<Run<'_>, D::Error> {
         let (n, sample) = self.reservoir_sample(data, k)?;
         expect_enough_rows(n, k);
-        let seeds = self.install(|| self.to_pruning_domain(&sample, k, rotate));
+        let seeds = self.compute(|exec| self.to_pruning_domain(&sample, k, rotate, exec));
         let mut run = Run::new(self, k, n, iters, seeds);
         run.fit_stream(data, rotate)?;
         Ok(run)
@@ -604,12 +662,12 @@ impl SuperKMeans {
 
     /// A copy of the `n` rows, rotated into the pruning domain when `rotate`
     /// is set.
-    fn to_pruning_domain(&self, rows: &[f32], n: usize, rotate: bool) -> Vec<f32> {
+    fn to_pruning_domain(&self, rows: &[f32], n: usize, rotate: bool, exec: Exec) -> Vec<f32> {
         if !rotate {
             return rows.to_vec();
         }
         let mut rotated = vec![0.0_f32; rows.len()];
-        self.pruner.rotate(rows, &mut rotated, n);
+        self.pruner.rotate(rows, &mut rotated, n, exec);
         rotated
     }
 
@@ -620,16 +678,20 @@ impl SuperKMeans {
     pub(crate) fn with_rotated<R>(
         &self,
         block: Contiguous<'_>,
+        exec: Exec,
         body: impl FnOnce(&mut [f32]) -> R,
     ) -> R {
         match block {
-            Contiguous::Borrowed(matrix) => {
-                body(&mut self.to_pruning_domain(matrix.as_slice(), matrix.n(), self.rotates()))
-            }
+            Contiguous::Borrowed(matrix) => body(&mut self.to_pruning_domain(
+                matrix.as_slice(),
+                matrix.n(),
+                self.rotates(),
+                exec,
+            )),
             Contiguous::Owned(vectors) => {
                 if self.rotates() {
                     let n = vectors.n();
-                    self.pruner.rotate_in_place(&mut vectors.data, n);
+                    self.pruner.rotate_in_place(&mut vectors.data, n, exec);
                 }
                 body(&mut vectors.data)
             }
@@ -638,13 +700,13 @@ impl SuperKMeans {
 
     /// Pruning-domain centroids as training returns them: unrotated when
     /// [`SuperKMeansConfig::unrotate_centroids`] is on.
-    pub(crate) fn output_centroids(&self, rotated: Vec<f32>) -> Vec<f32> {
+    pub(crate) fn output_centroids(&self, rotated: Vec<f32>, exec: Exec) -> Vec<f32> {
         if !self.config.unrotate_centroids {
             return rotated;
         }
         let mut out = vec![0.0_f32; rotated.len()];
         self.pruner
-            .unrotate(&rotated, &mut out, rotated.len() / self.d);
+            .unrotate(&rotated, &mut out, rotated.len() / self.d, exec);
         out
     }
 
@@ -678,7 +740,7 @@ impl SuperKMeans {
             centroids.d(),
             self.d
         );
-        self.install(|| assign(vectors, centroids))
+        self.compute(|exec| nearest_centroids(vectors, centroids, exec))
     }
 
     /// Brute-force assignment to the nearest centroid and a SOAR secondary, as
@@ -700,7 +762,7 @@ impl SuperKMeans {
             self.d,
             "centroids dimensionality does not match"
         );
-        self.install(|| assign_soar(vectors, centroids, lambda))
+        self.compute(|exec| soar_replicas(vectors, centroids, lambda, 2, exec))
     }
 
     /// Re-assign the training set to its nearest centroid using the pruning path.
@@ -735,27 +797,29 @@ impl SuperKMeans {
         );
         let n_centroids = trained.cluster_sizes.len();
 
-        self.install(|| {
+        self.compute(|exec| {
             if !self.can_prune(n_centroids) {
                 if !self.config.suppress_warnings {
                     eprintln!(
                         "WARNING: AssignTrainingPoints cannot use pruning, falling back to brute force"
                     );
                 }
-                return assign(vectors, Matrix::new(&trained.centroids, n_centroids, d));
+                let centroids = Matrix::new(&trained.centroids, n_centroids, d);
+                return nearest_centroids(vectors, centroids, exec);
             }
 
             let partial_d = self.initial_partial_d() as usize;
             let rotated;
             let data = if self.rotates() {
-                rotated = self.to_pruning_domain(vectors.as_slice(), n_vectors, true);
+                rotated = self.to_pruning_domain(vectors.as_slice(), n_vectors, true, exec);
                 &rotated
             } else {
                 vectors.as_slice()
             };
             let centroids = trained.rotated_centroids();
-            let centroid_partial_norms = squared_norms_partial(centroids, n_centroids, d, partial_d);
-            let data_partial_norms = squared_norms_partial(data, n_vectors, d, partial_d);
+            let centroid_partial_norms =
+                squared_norms_partial(centroids, n_centroids, d, partial_d, exec);
+            let data_partial_norms = squared_norms_partial(data, n_vectors, d, partial_d, exec);
 
             // Training row i is input row i, so the trained assignments seed directly.
             let mut result_assignments = trained.assignments.clone();
@@ -776,6 +840,7 @@ impl SuperKMeans {
                 partial_d,
                 &mut vec![0_usize; n_vectors],
                 &mut Vec::new(),
+                exec,
             );
 
             result_assignments
@@ -850,7 +915,7 @@ impl<'a> Run<'a> {
     /// tightens and stopping early on convergence.
     ///
     /// `norms` holds the rows' full-width squared norms.
-    fn fit_rows(&mut self, data: &[f32], norms: Vec<f32>) {
+    fn fit_rows(&mut self, data: &[f32], norms: Vec<f32>, exec: Exec) {
         let can_prune = self.skm.can_prune(self.k);
         let mut scratch = RowScratch {
             norms,
@@ -864,10 +929,10 @@ impl<'a> Run<'a> {
             let gemm_only = iter_idx == 0 || !can_prune;
             if !gemm_only && !partial_norms_computed {
                 scratch.norms =
-                    squared_norms_partial(data, self.n, self.skm.d, self.partial_d as usize);
+                    squared_norms_partial(data, self.n, self.skm.d, self.partial_d as usize, exec);
                 partial_norms_computed = true;
             }
-            self.pass_over_rows(data, gemm_only, &mut scratch);
+            self.pass_over_rows(data, gemm_only, &mut scratch, exec);
 
             if self.should_stop_early() {
                 break;
@@ -895,7 +960,13 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn pass_over_rows(&mut self, data: &[f32], gemm_only: bool, scratch: &mut RowScratch) {
+    fn pass_over_rows(
+        &mut self,
+        data: &[f32],
+        gemm_only: bool,
+        scratch: &mut RowScratch,
+        exec: Exec,
+    ) {
         let skm = self.skm;
         let (d, n_clusters, n_samples) = (skm.d, self.k, self.n);
 
@@ -904,7 +975,7 @@ impl<'a> Run<'a> {
         }
 
         if gemm_only {
-            self.centroid_norms = squared_norms(&self.prev_centroids, n_clusters, d);
+            self.centroid_norms = squared_norms(&self.prev_centroids, n_clusters, d, exec);
             batch::find_nearest_neighbor(
                 data,
                 &self.prev_centroids,
@@ -916,11 +987,17 @@ impl<'a> Run<'a> {
                 &mut self.assignments,
                 &mut scratch.distances,
                 &mut self.gemm_buf,
+                exec,
             );
         } else {
             // Partial norms for pruning.
-            self.centroid_norms =
-                squared_norms_partial(&self.prev_centroids, n_clusters, d, self.partial_d as usize);
+            self.centroid_norms = squared_norms_partial(
+                &self.prev_centroids,
+                n_clusters,
+                d,
+                self.partial_d as usize,
+                exec,
+            );
             scratch.not_pruned_counts.fill(0);
             batch::find_nearest_neighbor_with_pruning(
                 data,
@@ -938,6 +1015,7 @@ impl<'a> Run<'a> {
                 self.partial_d as usize,
                 &mut scratch.not_pruned_counts,
                 &mut self.gemm_buf,
+                exec,
             );
         }
 
@@ -948,6 +1026,7 @@ impl<'a> Run<'a> {
             &mut self.horizontal_centroids,
             &mut self.cluster_sizes,
             d,
+            exec,
         );
 
         let pruning = (!gemm_only).then(|| {
@@ -956,7 +1035,8 @@ impl<'a> Run<'a> {
             let not_pruned_pct =
                 self.adjust_partial_d((not_pruned / (n_samples as f64 * n_clusters as f64)) as f32);
             if self.partial_d != partial_d {
-                scratch.norms = squared_norms_partial(data, n_samples, d, self.partial_d as usize);
+                scratch.norms =
+                    squared_norms_partial(data, n_samples, d, self.partial_d as usize, exec);
             }
             PruningStats {
                 partial_d,
@@ -964,13 +1044,14 @@ impl<'a> Run<'a> {
             }
         });
 
-        let (empty_revived, small_revived) = self.consolidate_centroids();
+        let (empty_revived, small_revived) = self.consolidate_centroids(exec);
         let sse: f64 = scratch.distances.iter().map(|&dist| dist as f64).sum();
         let shift = centroid_shift(
             &self.horizontal_centroids,
             &self.prev_centroids,
             n_clusters,
             d,
+            exec,
         );
 
         self.push_iteration_stats(sse, shift, empty_revived, small_revived, pruning);
@@ -993,11 +1074,11 @@ impl<'a> Run<'a> {
         }
         self.horizontal_centroids.fill(0.0);
         self.cluster_sizes.fill(0);
-        self.centroid_norms = skm.install(|| {
+        self.centroid_norms = skm.compute(|exec| {
             if gemm_only {
-                squared_norms(&self.prev_centroids, n_clusters, d)
+                squared_norms(&self.prev_centroids, n_clusters, d, exec)
             } else {
-                squared_norms_partial(&self.prev_centroids, n_clusters, d, partial_d)
+                squared_norms_partial(&self.prev_centroids, n_clusters, d, partial_d, exec)
             }
         });
 
@@ -1021,7 +1102,7 @@ impl<'a> Run<'a> {
             } = scratch;
 
             dataset::visit_work_batches(data, d, X_BATCH_SIZE, coalesce, |batch| {
-                skm.install(|| {
+                skm.compute(|exec| {
                     let n = batch.n();
                     assert!(
                         offset + n <= n_samples,
@@ -1029,7 +1110,7 @@ impl<'a> Run<'a> {
                     );
                     let x: &[f32] = if rotate {
                         rotated.resize(n * d, 0.0);
-                        pruner.rotate(batch.as_slice(), rotated, n);
+                        pruner.rotate(batch.as_slice(), rotated, n, exec);
                         &rotated[..]
                     } else {
                         batch.as_slice()
@@ -1038,7 +1119,7 @@ impl<'a> Run<'a> {
                     distances.resize(n, 0.0);
 
                     if gemm_only {
-                        let norms = squared_norms(x, n, d);
+                        let norms = squared_norms(x, n, d, exec);
                         batch::find_nearest_neighbor(
                             x,
                             prev_centroids,
@@ -1050,9 +1131,10 @@ impl<'a> Run<'a> {
                             knn,
                             distances,
                             gemm_buf,
+                            exec,
                         );
                     } else {
-                        let norms = squared_norms_partial(x, n, d, partial_d);
+                        let norms = squared_norms_partial(x, n, d, partial_d, exec);
                         not_pruned_counts.clear();
                         not_pruned_counts.resize(n, 0);
                         batch::find_nearest_neighbor_with_pruning(
@@ -1071,12 +1153,13 @@ impl<'a> Run<'a> {
                             partial_d,
                             not_pruned_counts,
                             gemm_buf,
+                            exec,
                         );
                         not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
                     }
 
                     sse += distances.iter().map(|&dist| dist as f64).sum::<f64>();
-                    accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d);
+                    accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
                     offset += n;
                 });
             })?;
@@ -1096,13 +1179,14 @@ impl<'a> Run<'a> {
             }
         });
 
-        let ((empty_revived, small_revived), shift) = skm.install(|| {
-            let revived = self.consolidate_centroids();
+        let ((empty_revived, small_revived), shift) = skm.compute(|exec| {
+            let revived = self.consolidate_centroids(exec);
             let shift = centroid_shift(
                 &self.horizontal_centroids,
                 &self.prev_centroids,
                 n_clusters,
                 d,
+                exec,
             );
             (revived, shift)
         });
@@ -1165,14 +1249,14 @@ impl<'a> Run<'a> {
     ///
     /// Normalizing last matters: [`Self::split_clusters`] perturbs rows, so
     /// those have to land on the sphere too.
-    fn consolidate_centroids(&mut self) -> (usize, usize) {
+    fn consolidate_centroids(&mut self, exec: Exec) -> (usize, usize) {
         let d = self.skm.d;
-        mean_rows_by_count(&mut self.horizontal_centroids, &self.cluster_sizes, d);
+        mean_rows_by_count(&mut self.horizontal_centroids, &self.cluster_sizes, d, exec);
 
         let revived = self.split_clusters();
 
         if self.skm.config.angular {
-            normalize_rows_l2(&mut self.horizontal_centroids, self.k, d);
+            normalize_rows_l2(&mut self.horizontal_centroids, self.k, d, exec);
         }
         revived
     }
@@ -1383,21 +1467,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_pool_has_n_threads_threads() {
-        let sized = |n_threads| {
-            SuperKMeans::with_config(
-                8,
-                SuperKMeansConfig {
-                    n_threads,
-                    ..Default::default()
-                },
-            )
-            .install(rayon::current_num_threads)
+    /// Where a model with this setting computes: how it is told to run its
+    /// loops, and the size of the Rayon pool it is in, if any.
+    fn computes_on(parallelism: Parallelism) -> (Exec, Option<usize>) {
+        let config = SuperKMeansConfig {
+            parallelism,
+            ..Default::default()
         };
-        assert_eq!(sized(1), 1);
-        assert_eq!(sized(3), 3);
-        assert_eq!(sized(0), rayon::current_num_threads());
+        SuperKMeans::with_config(8, config).compute(|exec| {
+            let pool_size = rayon::current_thread_index().map(|_| rayon::current_num_threads());
+            (exec, pool_size)
+        })
+    }
+
+    #[test]
+    fn a_model_computes_where_its_parallelism_says() {
+        assert_eq!(
+            computes_on(Parallelism::Sequential),
+            (Exec::Sequential, None)
+        );
+        // A one-thread pool still runs inside its pool (bounding concurrent
+        // callers to one core), while skipping Rayon fork-join inside kernels.
+        assert_eq!(
+            computes_on(Parallelism::threads(1)),
+            (Exec::Sequential, Some(1))
+        );
+        assert_eq!(
+            computes_on(Parallelism::threads(3)),
+            (Exec::Parallel, Some(3))
+        );
+
+        let one = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(
+            computes_on(Parallelism::Pool(one)),
+            (Exec::Sequential, Some(1))
+        );
+
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(
+            computes_on(Parallelism::Pool(Arc::clone(&pool))),
+            (Exec::Parallel, Some(2))
+        );
+        // A sequential model stays sequential on a thread that could fan out.
+        assert_eq!(
+            pool.install(|| computes_on(Parallelism::Sequential)),
+            (Exec::Sequential, Some(2))
+        );
     }
 
     #[test]

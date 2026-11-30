@@ -3,11 +3,12 @@
 
 use std::convert::Infallible;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::thread::ThreadId;
 
 use superkmeans::{
     Dataset, FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, IterDataset,
-    Matrix, SuperKMeans, SuperKMeansConfig, make_blobs,
+    Matrix, Parallelism, SuperKMeans, SuperKMeansConfig, make_blobs,
 };
 
 /// Mean squared distance from each row to the centroid it is assigned to.
@@ -274,8 +275,9 @@ impl Dataset for Pinned<'_> {
     }
 }
 
-/// Training computes on the model's pool, but the scan itself stays with
-/// the caller, so a dataset tied to its thread still trains.
+/// Wherever a model computes, the scan itself stays with the caller, so a
+/// dataset tied to its thread still trains: on a pool, only the work on each
+/// batch leaves the calling thread.
 #[test]
 fn scans_run_on_the_calling_thread() {
     let (n, d) = (4_000usize, 16usize);
@@ -286,18 +288,41 @@ fn scans_run_on_the_calling_thread() {
         not_send: PhantomData,
     };
     let here = std::thread::current().id();
+    let shared = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
 
-    let mut flat = scan();
-    SuperKMeans::new(d).train(&mut flat, 10).unwrap();
-    assert!(!flat.passes.is_empty());
-    assert!(flat.passes.iter().all(|&thread| thread == here));
+    for parallelism in [
+        Parallelism::Sequential,
+        Parallelism::threads(2),
+        Parallelism::Pool(shared),
+    ] {
+        let base = SuperKMeansConfig {
+            parallelism,
+            ..Default::default()
+        };
 
-    let mut meso = scan();
-    HierarchicalSuperKMeans::with_config(d, leaf_config(50))
-        .train_meso(&mut meso, n)
-        .unwrap();
-    assert!(!meso.passes.is_empty());
-    assert!(meso.passes.iter().all(|&thread| thread == here));
+        let mut flat = scan();
+        SuperKMeans::with_config(d, base.clone())
+            .train(&mut flat, 10)
+            .unwrap();
+        assert!(!flat.passes.is_empty());
+        assert!(flat.passes.iter().all(|&thread| thread == here));
+
+        let mut meso = scan();
+        let cfg = HierarchicalSuperKMeansConfig {
+            base,
+            ..leaf_config(50)
+        };
+        HierarchicalSuperKMeans::with_config(d, cfg)
+            .train_meso(&mut meso, n)
+            .unwrap();
+        assert!(!meso.passes.is_empty());
+        assert!(meso.passes.iter().all(|&thread| thread == here));
+    }
 }
 
 /// A scan that fails partway through its second pass.

@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use superkmeans::distance::l2_squared;
 use superkmeans::{
     ClusterBalanceStats, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix,
-    SuperKMeans, SuperKMeansConfig, TicToc, Vectors,
+    Parallelism, SuperKMeans, SuperKMeansConfig, TicToc, Vectors,
 };
 
 const COHERE_N: usize = 10_000_000;
@@ -210,6 +210,7 @@ fn bench_full_sample_baseline(base: &[f32], n: usize, full_leaf_size: usize) {
         let mut timer = TicToc::new();
         let cfg = SuperKMeansConfig {
             angular: true,
+            parallelism: Parallelism::available(),
             suppress_warnings: true,
             use_aggressive_split: true,
             ..Default::default()
@@ -271,6 +272,7 @@ fn bench_full_sample_baseline(base: &[f32], n: usize, full_leaf_size: usize) {
             ..Default::default()
         };
         cfg.base.angular = true;
+        cfg.base.parallelism = Parallelism::available();
         cfg.base.suppress_warnings = true;
         let hskm = HierarchicalSuperKMeans::with_config(COHERE_D, cfg);
         timer.tic();
@@ -352,6 +354,7 @@ fn bench_sample_sweep(base: &[f32], n: usize, full_leaf_size: usize) {
             ..Default::default()
         };
         cfg.base.angular = true;
+        cfg.base.parallelism = Parallelism::available();
         cfg.base.suppress_warnings = true;
         let hskm = HierarchicalSuperKMeans::with_config(COHERE_D, cfg);
         timer.tic();
@@ -494,6 +497,7 @@ fn bench_iterations_sweep(base: &[f32], n: usize, full_leaf_size: usize) {
             ..Default::default()
         };
         cfg.base.angular = true;
+        cfg.base.parallelism = Parallelism::available();
         cfg.base.early_termination = false;
         cfg.base.suppress_warnings = true;
 
@@ -552,6 +556,7 @@ fn bench_iterations_sweep(base: &[f32], n: usize, full_leaf_size: usize) {
         let cfg = SuperKMeansConfig {
             iters,
             angular: true,
+            parallelism: Parallelism::available(),
             early_termination: false,
             suppress_warnings: true,
             use_aggressive_split: true,

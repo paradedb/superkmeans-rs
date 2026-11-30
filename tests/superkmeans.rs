@@ -11,7 +11,7 @@ use rand_distr::Distribution as _;
 
 use superkmeans::adsampling::ADSamplingPruner;
 use superkmeans::common::PRUNER_INITIAL_THRESHOLD;
-use superkmeans::{Matrix, SuperKMeans, SuperKMeansConfig, Vectors, make_blobs};
+use superkmeans::{Exec, Matrix, Parallelism, SuperKMeans, SuperKMeansConfig, Vectors, make_blobs};
 
 fn default_blobs(n: usize, d: usize, n_clusters: usize) -> Vec<f32> {
     make_blobs(n, d, n_clusters, false, 1.0, 10.0, 42)
@@ -170,23 +170,34 @@ fn trainers_are_send_and_sync() {
     assert_send_sync::<superkmeans::HierarchicalSuperKMeans>();
 }
 
-/// Training takes `&self`, so threads share one model.
+/// Training takes `&self`, so threads share one model, whether each caller
+/// computes on its own thread or all of them on the model's pool.
 #[test]
 fn one_model_trains_from_several_threads() {
     let (n, d, k) = (2_000, 32, 10);
     let data = default_blobs(n, d, k);
-    let kmeans = SuperKMeans::new(d);
-    let expected = kmeans.train(&mut Matrix::new(&data, n, d), k).unwrap();
+    let expected = SuperKMeans::new(d)
+        .train(&mut Matrix::new(&data, n, d), k)
+        .unwrap();
 
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                let trained = kmeans.train(&mut Matrix::new(&data, n, d), k).unwrap();
-                assert_eq!(trained.centroids, expected.centroids);
-                assert_eq!(trained.assignments, expected.assignments);
-            });
-        }
-    });
+    for parallelism in [Parallelism::Sequential, Parallelism::threads(2)] {
+        let kmeans = SuperKMeans::with_config(
+            d,
+            SuperKMeansConfig {
+                parallelism,
+                ..Default::default()
+            },
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let trained = kmeans.train(&mut Matrix::new(&data, n, d), k).unwrap();
+                    assert_eq!(trained.centroids, expected.centroids);
+                    assert_eq!(trained.assignments, expected.assignments);
+                });
+            }
+        });
+    }
 }
 
 // ----- Early termination -----
@@ -343,7 +354,7 @@ fn pre_rotated_data_produces_identical_results() {
     // data_already_rotated=true (which forces unrotate_centroids=false).
     let pruner = ADSamplingPruner::new(d, PRUNER_INITIAL_THRESHOLD, seed);
     let mut rotated_data = vec![0.0_f32; n * d];
-    pruner.rotate(&data, &mut rotated_data, n);
+    pruner.rotate(&data, &mut rotated_data, n, Exec::Sequential);
 
     let cfg2 = SuperKMeansConfig {
         iters: 10,

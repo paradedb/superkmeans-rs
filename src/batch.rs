@@ -1,12 +1,14 @@
 //! Batched nearest-neighbour search built on top of SGEMM and the pruning kernel.
+//!
+//! Every kernel takes an [`Exec`] and runs the same loops over the same
+//! batches either way, so its output does not depend on the choice.
 
 use std::collections::BinaryHeap;
-
-use rayon::prelude::*;
 
 use crate::adsampling::ADSamplingPruner;
 use crate::common::{MINI_BATCH_SIZE, X_BATCH_SIZE, Y_BATCH_SIZE};
 use crate::distance::{dot, l2_squared};
+use crate::parallelism::Exec;
 use crate::pdxearch::top1_partial_search;
 
 /// Compute `out[i * ldc + j] = dot(x[i, :effective_d], y[j, :effective_d])`; `ldc` is the
@@ -20,6 +22,7 @@ fn blas_dot_products(
     effective_d: usize,
     out: &mut [f32], // batch_n_x rows of batch_n_y values, ldc apart
     ldc: usize,
+    exec: Exec,
 ) {
     debug_assert!(x_batch.len() >= batch_n_x * d);
     debug_assert!(y_batch.len() >= batch_n_y * d);
@@ -42,9 +45,10 @@ fn blas_dot_products(
         );
     };
 
-    // Dispatch mini-batches across Rayon threads and keep each `sgemm_ld` call
-    // single-threaded so BLAS and Rayon never run competing thread pools.
-    out.par_chunks_mut(MINI_BATCH_SIZE * ldc)
+    // One single-threaded `sgemm_ld` call per mini-batch, so BLAS and Rayon
+    // never run competing thread pools and both ways of running the loop make
+    // the same calls.
+    exec.chunks_mut(out, MINI_BATCH_SIZE * ldc)
         .enumerate()
         .for_each(|(mb, chunk)| {
             let r = mb * MINI_BATCH_SIZE;
@@ -85,6 +89,7 @@ pub fn find_soar_assignments(
     out_primary: &mut [u32],
     out_secondary: &mut [u32],
     buf: &mut Vec<f32>,
+    exec: Exec,
 ) {
     find_soar_replica_assignments(
         x,
@@ -99,6 +104,7 @@ pub fn find_soar_assignments(
         out_primary,
         out_secondary,
         buf,
+        exec,
     );
 }
 
@@ -118,6 +124,7 @@ pub fn find_soar_replica_assignments(
     out_primary: &mut [u32],
     out_secondary: &mut [u32],
     buf: &mut Vec<f32>,
+    exec: Exec,
 ) {
     assert!(replicas > 0);
     let secondaries = replicas - 1;
@@ -159,8 +166,7 @@ pub fn find_soar_replica_assignments(
         let secondary = &mut out_secondary[i * secondaries..(i + t) * secondaries];
         let block_len = t * y_tile;
 
-        dist[..t * n_y]
-            .par_chunks_mut(block_len)
+        exec.chunks_mut(&mut dist[..t * n_y], block_len)
             .enumerate()
             .for_each(|(block, distances)| {
                 let j = block * y_tile;
@@ -174,6 +180,7 @@ pub fn find_soar_replica_assignments(
                     d,
                     distances,
                     cols,
+                    exec,
                 );
                 for (r, row) in distances.chunks_mut(cols).enumerate() {
                     for (c, value) in row.iter_mut().enumerate() {
@@ -181,7 +188,7 @@ pub fn find_soar_replica_assignments(
                     }
                 }
             });
-        primary.par_iter_mut().enumerate().for_each(|(r, idx)| {
+        exec.iter_mut(primary).enumerate().for_each(|(r, idx)| {
             let mut best = f32::MAX;
             for (block, distances) in dist[..t * n_y].chunks(block_len).enumerate() {
                 let cols = distances.len() / t;
@@ -207,9 +214,8 @@ pub fn find_soar_replica_assignments(
         }
 
         for replica in 0..secondaries.min(n_y - 1) {
-            residuals[..t * d]
-                .par_chunks_mut(d)
-                .zip(along[..t].par_iter_mut())
+            exec.chunks_mut(&mut residuals[..t * d], d)
+                .zip_iter_mut(&mut along[..t])
                 .enumerate()
                 .for_each(|(r, (residual, a))| {
                     let xr = &x_tile[r * d..(r + 1) * d];
@@ -237,9 +243,8 @@ pub fn find_soar_replica_assignments(
                     *a = xr.iter().zip(residual.iter()).map(|(p, q)| p * q).sum();
                 });
 
-            prod[..t * n_y]
-                .par_chunks_mut(block_len)
-                .zip(dist[..t * n_y].par_chunks_mut(block_len))
+            exec.chunks_mut(&mut prod[..t * n_y], block_len)
+                .zip_chunks_mut(&mut dist[..t * n_y], block_len)
                 .enumerate()
                 .for_each(|(block, (costs, distances))| {
                     let j = block * y_tile;
@@ -253,6 +258,7 @@ pub fn find_soar_replica_assignments(
                         d,
                         costs,
                         cols,
+                        exec,
                     );
                     for (r, (row, distances)) in costs
                         .chunks_mut(cols)
@@ -274,8 +280,7 @@ pub fn find_soar_replica_assignments(
                         }
                     }
                 });
-            secondary
-                .par_chunks_mut(secondaries)
+            exec.chunks_mut(secondary, secondaries)
                 .enumerate()
                 .for_each(|(r, assignments)| {
                     let mut best = f32::MAX;
@@ -438,6 +443,7 @@ pub(crate) fn find_soar_replica_assignments_shortlist(
     candidates: usize,
     out_primary: &mut [u32],
     out_secondary: &mut [u32],
+    exec: Exec,
 ) {
     assert!(replicas >= 2 && n_y >= 2);
     let secondaries = replicas - 1;
@@ -472,7 +478,7 @@ pub(crate) fn find_soar_replica_assignments_shortlist(
         let dots = &mut dots[..t * n_y];
 
         // Pass 1: centroid-major blocks of `⟨x, y_c⟩`.
-        dots.par_chunks_mut(block_len)
+        exec.chunks_mut(dots, block_len)
             .enumerate()
             .for_each(|(block, products)| {
                 let j = block * y_tile;
@@ -486,6 +492,7 @@ pub(crate) fn find_soar_replica_assignments_shortlist(
                     d,
                     products,
                     cols,
+                    exec,
                 );
             });
         let dots = &*dots;
@@ -496,9 +503,8 @@ pub(crate) fn find_soar_replica_assignments_shortlist(
             dots[block * block_len + r * cols + c - block * y_tile]
         };
 
-        primary
-            .par_iter_mut()
-            .zip(secondary.par_chunks_mut(secondaries))
+        exec.iter_mut(primary)
+            .zip_chunks_mut(secondary, secondaries)
             .enumerate()
             .for_each_init(
                 || ShortlistScratch::new(n_y, m),
@@ -571,6 +577,7 @@ pub fn find_nearest_neighbor(
     out_knn: &mut [u32],
     out_distances: &mut [f32],
     buf: &mut Vec<f32>,
+    exec: Exec,
 ) {
     for v in out_distances.iter_mut().take(n_x) {
         *v = f32::MAX;
@@ -600,6 +607,7 @@ pub fn find_nearest_neighbor(
                 d,
                 &mut buf[..batch_n_x * batch_n_y],
                 batch_n_y,
+                exec,
             );
 
             let dist_window = &mut out_distances[i..i + batch_n_x];
@@ -608,10 +616,9 @@ pub fn find_nearest_neighbor(
             let ny = norms_y;
             let j_off = j;
 
-            buf[..batch_n_x * batch_n_y]
-                .par_chunks_mut(batch_n_y)
-                .zip(dist_window.par_iter_mut())
-                .zip(knn_window.par_iter_mut())
+            exec.chunks_mut(&mut buf[..batch_n_x * batch_n_y], batch_n_y)
+                .zip_iter_mut(dist_window)
+                .zip_iter_mut(knn_window)
                 .enumerate()
                 .for_each(|(r, ((row, best_d), best_idx))| {
                     let norm_x_i = nx[i + r];
@@ -649,6 +656,7 @@ pub fn find_k_nearest_neighbors(
     k: usize,
     out_knn: &mut [u32],       // n_x × k
     out_distances: &mut [f32], // n_x × k
+    exec: Exec,
 ) {
     for v in out_distances.iter_mut() {
         *v = f32::MAX;
@@ -678,6 +686,7 @@ pub fn find_k_nearest_neighbors(
                 d,
                 &mut buf[..batch_n_x * batch_n_y],
                 batch_n_y,
+                exec,
             );
 
             // Per row: convert dot to L2 then merge into the current top-k for that query.
@@ -692,10 +701,9 @@ pub fn find_k_nearest_neighbors(
             let dist_window = &mut out_distances[i_base * k..(i_base + batch_n_x) * k];
             let knn_window = &mut out_knn[i_base * k..(i_base + batch_n_x) * k];
 
-            buf_slice
-                .par_chunks_mut(bn_y)
-                .zip(dist_window.par_chunks_mut(k))
-                .zip(knn_window.par_chunks_mut(k))
+            exec.chunks_mut(buf_slice, bn_y)
+                .zip_chunks_mut(dist_window, k)
+                .zip_chunks_mut(knn_window, k)
                 .enumerate()
                 .for_each(|(r, ((row, dist_row), knn_row))| {
                     let norm_x_i = nx[i_base + r];
@@ -751,6 +759,7 @@ pub fn find_nearest_neighbor_with_pruning(
     partial_d: usize,
     out_not_pruned_counts: &mut [usize],
     buf: &mut Vec<f32>,
+    exec: Exec,
 ) {
     ensure_buf(buf, n_x, n_y);
 
@@ -773,6 +782,7 @@ pub fn find_nearest_neighbor_with_pruning(
                 partial_d,
                 &mut buf[..batch_n_x * batch_n_y],
                 batch_n_y,
+                exec,
             );
 
             let i_base = i;
@@ -786,11 +796,10 @@ pub fn find_nearest_neighbor_with_pruning(
             let dist_window = &mut out_distances[i_base..i_base + batch_n_x];
             let npc_window = &mut out_not_pruned_counts[i_base..i_base + batch_n_x];
 
-            buf_slice
-                .par_chunks_mut(bn_y)
-                .zip(knn_window.par_iter_mut())
-                .zip(dist_window.par_iter_mut())
-                .zip(npc_window.par_iter_mut())
+            exec.chunks_mut(buf_slice, bn_y)
+                .zip_iter_mut(knn_window)
+                .zip_iter_mut(dist_window)
+                .zip_iter_mut(npc_window)
                 .enumerate()
                 // Reuse one `positions` scratch buffer per worker thread instead
                 // of allocating a Vec per row; top1_partial_search clears it.
