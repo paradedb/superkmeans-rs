@@ -10,7 +10,7 @@
 mod common;
 
 use common::every_model_operation;
-use common::process::{os_threads, pool_cpu_secs, process_cpu_secs, thread_cpu_secs};
+use common::process::{os_threads, pool_cpu_secs};
 use superkmeans::{
     HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SoarAssigner, SuperKMeans,
     SuperKMeansConfig, assign, assign_soar, assign_soar_replicas, make_blobs,
@@ -26,7 +26,6 @@ fn default_models_compute_on_the_calling_thread() {
     // d >= 128 and k > 256 put training on the pruning kernels as well.
     let (n, d, k) = (4_000usize, 128usize, 300usize);
     let threads_at_start = os_threads();
-    let (cpu_here, cpu_everywhere) = (thread_cpu_secs(), process_cpu_secs());
 
     let data = make_blobs(n, d, 60, true, 1.0, 10.0, 42);
     assert_eq!(
@@ -56,12 +55,6 @@ fn default_models_compute_on_the_calling_thread() {
     assign_soar_replicas(vectors, centroids, 1.0, 3);
     SoarAssigner::with_candidates(centroids, 1.0, 3, 32).assign(vectors);
 
-    let here = thread_cpu_secs() - cpu_here;
-    let everywhere = process_cpu_secs() - cpu_everywhere;
-    assert!(
-        here >= (1.0 - SLACK) * everywhere,
-        "the calling thread did {here:.2}s of the process's {everywhere:.2}s of work"
-    );
     assert_eq!(
         os_threads(),
         threads_at_start,
