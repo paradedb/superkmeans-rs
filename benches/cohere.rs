@@ -12,16 +12,48 @@ use std::fs::File;
 use std::hint::black_box;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use superkmeans::{HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SuperKMeans};
+use superkmeans::{
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
+    SuperKMeansConfig, rayon,
+};
 
 const N: usize = 10_000_000;
 const D: usize = 1024;
 const K: usize = 10_000;
 /// Request at least K leaves for the hierarchical bench (`N / target_leaf_size`).
 const HIER_TARGET_LEAF_SIZE: usize = N / K;
+
+/// Models compute on the calling thread unless told otherwise. These benches
+/// measure the parallel path on one shared pool of one thread per available CPU
+/// so pool creation and teardown stay outside the timed loop.
+fn shared_pool() -> Arc<rayon::ThreadPool> {
+    Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .build()
+            .expect("build benchmark thread pool"),
+    )
+}
+
+fn flat(pool: &Arc<rayon::ThreadPool>) -> SuperKMeans {
+    let cfg = SuperKMeansConfig {
+        parallelism: Parallelism::Pool(Arc::clone(pool)),
+        ..Default::default()
+    };
+    SuperKMeans::with_config(D, cfg)
+}
+
+/// [`flat`]'s hierarchical counterpart.
+fn hierarchical(pool: &Arc<rayon::ThreadPool>) -> HierarchicalSuperKMeans {
+    let mut cfg = HierarchicalSuperKMeansConfig {
+        target_leaf_size: HIER_TARGET_LEAF_SIZE,
+        ..Default::default()
+    };
+    cfg.base.parallelism = Parallelism::Pool(Arc::clone(pool));
+    HierarchicalSuperKMeans::with_config(D, cfg)
+}
 
 fn data_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/data_cohere.bin")
@@ -61,6 +93,7 @@ fn load_cohere() -> &'static [f32] {
 
 fn bench_train(c: &mut Criterion) {
     let data = load_cohere();
+    let pool = shared_pool();
 
     let mut group = c.benchmark_group("train");
     // Criterion's minimum sample size is 10.
@@ -71,11 +104,11 @@ fn bench_train(c: &mut Criterion) {
         BenchmarkId::new("SuperKMeans", format!("n{N}_k{K}_d{D}")),
         |b| {
             b.iter(|| {
-                let mut kmeans = SuperKMeans::new(K, D);
-                let centroids = kmeans
-                    .train(&mut Matrix::new(black_box(data), N, D))
+                let kmeans = flat(&pool);
+                let trained = kmeans
+                    .train(&mut Matrix::new(black_box(data), N, D), K)
                     .unwrap();
-                black_box(centroids);
+                black_box(trained);
             });
         },
     );
@@ -87,13 +120,9 @@ fn bench_train(c: &mut Criterion) {
         ),
         |b| {
             b.iter(|| {
-                let cfg = HierarchicalSuperKMeansConfig {
-                    target_leaf_size: HIER_TARGET_LEAF_SIZE,
-                    ..Default::default()
-                };
-                let mut kmeans = HierarchicalSuperKMeans::with_config(D, cfg);
-                let centroids = kmeans.train(&mut Matrix::new(black_box(data), N, D));
-                black_box(centroids);
+                let kmeans = hierarchical(&pool);
+                let trained = kmeans.train(&mut Matrix::new(black_box(data), N, D));
+                black_box(trained);
             });
         },
     );
@@ -103,20 +132,21 @@ fn bench_train(c: &mut Criterion) {
 
 fn bench_assign(c: &mut Criterion) {
     let data = load_cohere();
+    let pool = shared_pool();
 
     // Train once outside the timed loop; assign is what we measure.
     let flat_centroids = {
-        let mut kmeans = SuperKMeans::new(K, D);
-        kmeans.train(&mut Matrix::new(data, N, D)).unwrap()
+        let kmeans = flat(&pool);
+        kmeans
+            .train(&mut Matrix::new(data, N, D), K)
+            .unwrap()
+            .centroids
     };
     let (hier_centroids, hier_k) = {
-        let cfg = HierarchicalSuperKMeansConfig {
-            target_leaf_size: HIER_TARGET_LEAF_SIZE,
-            ..Default::default()
-        };
-        let mut kmeans = HierarchicalSuperKMeans::with_config(D, cfg);
-        let centroids = kmeans.train(&mut Matrix::new(data, N, D));
-        (centroids, kmeans.base.n_clusters)
+        let kmeans = hierarchical(&pool);
+        let trained = kmeans.train(&mut Matrix::new(data, N, D));
+        let k = trained.n_clusters();
+        (trained.centroids, k)
     };
 
     let mut group = c.benchmark_group("assign");
@@ -126,8 +156,8 @@ fn bench_assign(c: &mut Criterion) {
     group.bench_function(
         BenchmarkId::new("SuperKMeans", format!("n{N}_k{K}_d{D}")),
         |b| {
+            let kmeans = flat(&pool);
             b.iter(|| {
-                let kmeans = SuperKMeans::new(K, D);
                 let assignments = kmeans.assign(
                     Matrix::new(black_box(data), N, D),
                     Matrix::new(black_box(&flat_centroids), K, D),
@@ -143,8 +173,8 @@ fn bench_assign(c: &mut Criterion) {
             format!("n{N}_leaf{HIER_TARGET_LEAF_SIZE}_d{D}"),
         ),
         |b| {
+            let kmeans = hierarchical(&pool);
             b.iter(|| {
-                let kmeans = HierarchicalSuperKMeans::new(D);
                 let assignments = kmeans.assign(
                     Matrix::new(black_box(data), N, D),
                     Matrix::new(black_box(&hier_centroids), hier_k, D),

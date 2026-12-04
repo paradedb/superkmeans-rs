@@ -8,10 +8,10 @@ use std::sync::OnceLock;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Normal};
-use rayon::prelude::*;
 
 use crate::common::{KnnCandidate, MINI_BATCH_SIZE};
 use crate::gemm;
+use crate::parallelism::Exec;
 
 pub struct ADSamplingPruner {
     pub num_dimensions: usize,
@@ -61,13 +61,12 @@ impl ADSamplingPruner {
     }
 
     /// out = vectors * matrix^T
-    pub fn rotate(&self, vectors: &[f32], out: &mut [f32], n: usize) {
+    pub fn rotate(&self, vectors: &[f32], out: &mut [f32], n: usize, exec: Exec) {
         let d = self.num_dimensions;
         debug_assert!(vectors.len() >= n * d);
         debug_assert!(out.len() >= n * d);
         let matrix = self.matrix();
-        out[..n * d]
-            .par_chunks_mut(MINI_BATCH_SIZE * d)
+        exec.chunks_mut(&mut out[..n * d], MINI_BATCH_SIZE * d)
             .enumerate()
             .for_each(|(mb, out_chunk)| {
                 let r = mb * MINI_BATCH_SIZE;
@@ -90,11 +89,17 @@ impl ADSamplingPruner {
 
     /// In-place `rotate`: rewrites `data` block-by-block through a bounded
     /// scratch buffer instead of a second full-size allocation.
-    pub fn rotate_in_place(&self, data: &mut [f32], n: usize) {
-        self.rotate_in_place_blocked(data, n, 8 << 20);
+    pub fn rotate_in_place(&self, data: &mut [f32], n: usize, exec: Exec) {
+        self.rotate_in_place_blocked(data, n, 8 << 20, exec);
     }
 
-    fn rotate_in_place_blocked(&self, data: &mut [f32], n: usize, scratch_bytes: usize) {
+    fn rotate_in_place_blocked(
+        &self,
+        data: &mut [f32],
+        n: usize,
+        scratch_bytes: usize,
+        exec: Exec,
+    ) {
         let d = self.num_dimensions;
         debug_assert!(data.len() >= n * d);
         let matrix = self.matrix();
@@ -103,8 +108,7 @@ impl ADSamplingPruner {
         let mut scratch = vec![0.0_f32; block_rows * d];
         for chunk in data[..n * d].chunks_mut(block_rows * d) {
             let rows = chunk.len() / d;
-            scratch[..rows * d]
-                .par_chunks_mut(mini_rows * d)
+            exec.chunks_mut(&mut scratch[..rows * d], mini_rows * d)
                 .enumerate()
                 .for_each(|(mb, scratch_sub)| {
                     let r = mb * mini_rows;
@@ -128,13 +132,12 @@ impl ADSamplingPruner {
     }
 
     /// out = rotated * matrix   (inverse of `rotate` for orthonormal matrix).
-    pub fn unrotate(&self, rotated: &[f32], out: &mut [f32], n: usize) {
+    pub fn unrotate(&self, rotated: &[f32], out: &mut [f32], n: usize, exec: Exec) {
         let d = self.num_dimensions;
         debug_assert!(rotated.len() >= n * d);
         debug_assert!(out.len() >= n * d);
         let matrix = self.matrix();
-        out[..n * d]
-            .par_chunks_mut(MINI_BATCH_SIZE * d)
+        exec.chunks_mut(&mut out[..n * d], MINI_BATCH_SIZE * d)
             .enumerate()
             .for_each(|(mb, out_chunk)| {
                 let r = mb * MINI_BATCH_SIZE;
@@ -258,8 +261,8 @@ mod tests {
         let original = generate_random_vectors(n, d, -1.0, 1.0, 42);
         let mut rotated = vec![0.0_f32; n * d];
         let mut recovered = vec![0.0_f32; n * d];
-        pruner.rotate(&original, &mut rotated, n);
-        pruner.unrotate(&rotated, &mut recovered, n);
+        pruner.rotate(&original, &mut rotated, n, Exec::Sequential);
+        pruner.unrotate(&rotated, &mut recovered, n, Exec::Sequential);
         let mut max_err = 0.0_f64;
         let mut sum_err = 0.0_f64;
         for i in 0..n * d {
@@ -315,11 +318,11 @@ mod tests {
         let pruner = ADSamplingPruner::new(d, 2.1, 42);
         let original = generate_random_vectors(n, d, -1.0, 1.0, 7);
         let mut expected = vec![0.0_f32; n * d];
-        pruner.rotate(&original, &mut expected, n);
+        pruner.rotate(&original, &mut expected, n, Exec::Sequential);
 
         // Small scratch forces multiple blocks (8 rows per block).
         let mut in_place = original.clone();
-        pruner.rotate_in_place_blocked(&mut in_place, n, 8 * d * 4);
+        pruner.rotate_in_place_blocked(&mut in_place, n, 8 * d * 4, Exec::Sequential);
         for i in 0..n * d {
             let e = (expected[i] - in_place[i]).abs();
             assert!(e < 1e-5, "mismatch at {i}: {e}");
@@ -327,7 +330,7 @@ mod tests {
 
         // Default scratch (single block at this size).
         let mut single_block = original.clone();
-        pruner.rotate_in_place(&mut single_block, n);
+        pruner.rotate_in_place(&mut single_block, n, Exec::Sequential);
         assert_eq!(single_block, expected);
     }
 
@@ -338,7 +341,7 @@ mod tests {
             let pruner = ADSamplingPruner::new(d, 2.1, 42);
             let original = generate_random_vectors(n, d, -1.0, 1.0, 42);
             let mut rotated = vec![0.0_f32; n * d];
-            pruner.rotate(&original, &mut rotated, n);
+            pruner.rotate(&original, &mut rotated, n, Exec::Sequential);
             for i in 0..n {
                 let on = norm(&original[i * d..(i + 1) * d]);
                 let rn = norm(&rotated[i * d..(i + 1) * d]);
@@ -358,7 +361,7 @@ mod tests {
             let pruner = ADSamplingPruner::new(d, 2.1, 42);
             let vectors = generate_random_vectors(n, d, -1.0, 1.0, 42);
             let mut rotated = vec![0.0_f32; n * d];
-            pruner.rotate(&vectors, &mut rotated, n);
+            pruner.rotate(&vectors, &mut rotated, n, Exec::Sequential);
             for i in 0..n {
                 for j in i + 1..n {
                     let vi = &vectors[i * d..(i + 1) * d];
@@ -385,7 +388,7 @@ mod tests {
             let pruner = ADSamplingPruner::new(d, 2.1, 42);
             let vectors = generate_random_vectors(n, d, -1.0, 1.0, 42);
             let mut rotated = vec![0.0_f32; n * d];
-            pruner.rotate(&vectors, &mut rotated, n);
+            pruner.rotate(&vectors, &mut rotated, n, Exec::Sequential);
             for i in 0..n {
                 for j in i + 1..n {
                     let vi = &vectors[i * d..(i + 1) * d];
@@ -425,8 +428,8 @@ mod tests {
         let input: Vec<f32> = (0..n * d).map(|_| normal.sample(&mut rng)).collect();
         let mut rotated = vec![0.0_f32; n * d];
         let mut restored = vec![0.0_f32; n * d];
-        pruner.rotate(&input, &mut rotated, n);
-        pruner.unrotate(&rotated, &mut restored, n);
+        pruner.rotate(&input, &mut rotated, n, Exec::Sequential);
+        pruner.unrotate(&rotated, &mut restored, n, Exec::Sequential);
         for i in 0..n * d {
             assert!(
                 (input[i] - restored[i]).abs() < 1.0e-3,
@@ -446,8 +449,8 @@ mod tests {
         let p2 = ADSamplingPruner::new(d, 2.1, 123);
         let mut r1 = vec![0.0_f32; n * d];
         let mut r2 = vec![0.0_f32; n * d];
-        p1.rotate(&original, &mut r1, n);
-        p2.rotate(&original, &mut r2, n);
+        p1.rotate(&original, &mut r1, n, Exec::Sequential);
+        p2.rotate(&original, &mut r2, n, Exec::Sequential);
         let any_diff = r1.iter().zip(&r2).any(|(a, b)| (a - b).abs() > 1e-6);
         assert!(
             any_diff,
@@ -464,8 +467,8 @@ mod tests {
         let p2 = ADSamplingPruner::new(d, 2.1, 42);
         let mut r1 = vec![0.0_f32; n * d];
         let mut r2 = vec![0.0_f32; n * d];
-        p1.rotate(&original, &mut r1, n);
-        p2.rotate(&original, &mut r2, n);
+        p1.rotate(&original, &mut r1, n, Exec::Sequential);
+        p2.rotate(&original, &mut r2, n, Exec::Sequential);
         for i in 0..n * d {
             assert_eq!(
                 r1[i], r2[i],

@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use superkmeans::distance::l2_squared;
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SuperKMeans, TicToc, Vectors,
-    make_blobs,
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
+    TicToc, Vectors, make_blobs,
 };
 
 const COHERE_N: usize = 10_000_000;
@@ -81,7 +81,10 @@ fn main() {
         None => {
             println!("dataset: synthetic blobs (Cohere dump not found)");
             let d = 768;
-            (make_blobs(n + n_queries, d, 200, true, 1.0, 10.0, 42), d)
+            // `make_blobs` fans out only from inside a pool: here, Rayon's
+            // global one, which the rest of this harness uses too.
+            let blobs = rayon::scope(|_| make_blobs(n + n_queries, d, 200, true, 1.0, 10.0, 42));
+            (blobs, d)
         }
     };
     let (base, queries) = all.split_at(n * d);
@@ -113,20 +116,22 @@ fn main() {
         ..Default::default()
     };
     cfg.base.suppress_warnings = true;
+    cfg.base.parallelism = Parallelism::available();
 
     println!("training on {n_train} rows (stride {stride}, leaf cap {leaf_size})...");
-    let mut kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
     timer.tic();
     let mut train_set = Vectors::new(train_set, d);
-    let centroids = kmeans.train(&mut train_set);
+    let trained = kmeans.train(&mut train_set);
     timer.toc();
     let build_secs = timer.milliseconds() / 1000.0;
-    let n_lists = kmeans.base.n_clusters;
+    let n_lists = trained.n_clusters();
+    let centroids = &trained.centroids;
     println!("built {n_lists} lists in {build_secs:.2}s");
 
     // Assign the full base set, which is what actually fills the posting lists.
     timer.tic();
-    let assignments = kmeans.assign(Matrix::new(base, n, d), Matrix::new(&centroids, n_lists, d));
+    let assignments = kmeans.assign(Matrix::new(base, n, d), Matrix::new(centroids, n_lists, d));
     timer.toc();
     println!(
         "assigned {n} vectors in {:.2}s",

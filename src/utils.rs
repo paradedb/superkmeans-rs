@@ -1,11 +1,21 @@
 //! Timing, blob data generation, brute-force reference routines, and small
 //! shared numeric kernels.
+//!
+//! Each kernel that can fan out comes in three forms. The plain name takes an
+//! [`Exec`] and picks: it fans out only under [`Exec::Parallel`], and only once
+//! the input is large enough to pay for it. The `_sequential` and `_parallel`
+//! forms are the two halves, public so that benchmarks can time each. A
+//! `_parallel` form always uses Rayon, on the pool of the thread that calls
+//! it, which is Rayon's global pool for a thread outside any pool. Models
+//! reach these kernels only through the plain names.
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Normal, Uniform};
 use rayon::prelude::*;
 use std::time::Instant;
+
+use crate::parallelism::Exec;
 
 /// Simple stopwatch matching the C++ TicToc API.
 pub struct TicToc {
@@ -46,6 +56,9 @@ impl TicToc {
 }
 
 /// Generate synthetic clusterable data (scikit-learn-style make_blobs).
+///
+/// Runs as [`Exec::current`] says: on the calling thread, or across the Rayon
+/// pool that thread is in. The rows are the same either way.
 pub fn make_blobs(
     n_samples: usize,
     n_features: usize,
@@ -66,8 +79,9 @@ pub fn make_blobs(
     let mut data = vec![0.0_f32; n_samples * n_features];
     let point_dist = Normal::new(0.0_f32, cluster_std).unwrap();
     let cluster_dist = Uniform::new(0_usize, n_centers);
+    let exec = Exec::current();
 
-    data.par_chunks_mut(n_features)
+    exec.chunks_mut(&mut data, n_features)
         .enumerate()
         .for_each(|(i, row)| {
             let mut local_rng = ChaCha8Rng::seed_from_u64(random_state.wrapping_add(i as u64 + 1));
@@ -79,7 +93,7 @@ pub fn make_blobs(
         });
 
     if normalize {
-        data.par_chunks_mut(n_features).for_each(|row| {
+        exec.chunks_mut(&mut data, n_features).for_each(|row| {
             let mut norm_sq = 0.0_f32;
             for &v in row.iter() {
                 norm_sq += v * v;
@@ -136,8 +150,10 @@ pub fn compute_l2_squared(a: &[f32], b: &[f32]) -> f32 {
 /// which is how the GEMM distance kernels avoid materializing differences: given
 /// both norm vectors, a single matrix product supplies every `x·y`. Squared, not
 /// rooted, because that is the form the expansion needs.
-pub fn squared_norms(vectors: &[f32], n_vectors: usize, d: usize) -> Vec<f32> {
-    squared_norms_partial(vectors, n_vectors, d, d)
+///
+/// The norms are the same whichever way `exec` runs them.
+pub fn squared_norms(vectors: &[f32], n_vectors: usize, d: usize, exec: Exec) -> Vec<f32> {
+    squared_norms_partial(vectors, n_vectors, d, d, exec)
 }
 
 /// [`squared_norms`] over just the leading `partial_d` dimensions of each row.
@@ -150,11 +166,12 @@ pub fn squared_norms_partial(
     n_vectors: usize,
     d: usize,
     partial_d: usize,
+    exec: Exec,
 ) -> Vec<f32> {
-    if n_vectors * partial_d.min(d) < NORM_PARALLEL_MIN_ELEMENTS {
-        squared_norms_partial_sequential(vectors, n_vectors, d, partial_d)
-    } else {
+    if exec == Exec::Parallel && n_vectors * partial_d.min(d) >= NORM_PARALLEL_MIN_ELEMENTS {
         squared_norms_partial_parallel(vectors, n_vectors, d, partial_d)
+    } else {
+        squared_norms_partial_sequential(vectors, n_vectors, d, partial_d)
     }
 }
 
@@ -299,19 +316,21 @@ const SCATTER_PARALLEL_MIN_OUTPUT_ELEMENTS: usize = 16 * 1024;
 /// This is k-means' convergence signal: callers compare it against their
 /// tolerance to decide whether to stop.
 ///
-/// Dispatches on matrix size between [`centroid_shift_sequential`] and
-/// [`centroid_shift_parallel`], which agree only to within f32 reduction order.
-/// Both are public so benchmarks can measure where the crossover lies.
+/// Under [`Exec::Parallel`], dispatches on matrix size between
+/// [`centroid_shift_sequential`] and [`centroid_shift_parallel`], which agree
+/// bit for bit. Both are public so benchmarks can measure where the crossover
+/// lies.
 pub fn centroid_shift(
     new_centroids: &[f32],
     prev_centroids: &[f32],
     n_clusters: usize,
     d: usize,
+    exec: Exec,
 ) -> f32 {
-    if n_clusters * d < REDUCTION_PARALLEL_MIN_ELEMENTS {
-        centroid_shift_sequential(new_centroids, prev_centroids, n_clusters, d)
-    } else {
+    if exec == Exec::Parallel && n_clusters * d >= REDUCTION_PARALLEL_MIN_ELEMENTS {
         centroid_shift_parallel(new_centroids, prev_centroids, n_clusters, d)
+    } else {
+        centroid_shift_sequential(new_centroids, prev_centroids, n_clusters, d)
     }
 }
 
@@ -331,18 +350,24 @@ pub fn centroid_shift_sequential(
 }
 
 /// One rayon work item per centroid [`centroid_shift`].
+///
+/// Only the per-centroid shifts are computed in parallel. They are then added
+/// up in centroid order, as [`centroid_shift_sequential`] adds them: a
+/// parallel sum would group the additions by how Rayon happened to split the
+/// rows, and the convergence test would see a different shift from run to run.
 pub fn centroid_shift_parallel(
     new_centroids: &[f32],
     prev_centroids: &[f32],
     n_clusters: usize,
     d: usize,
 ) -> f32 {
-    new_centroids
+    let shifts: Vec<f32> = new_centroids
         .par_chunks(d)
         .zip(prev_centroids.par_chunks(d))
         .take(n_clusters)
         .map(|(new_row, prev_row)| row_shift(new_row, prev_row))
-        .sum()
+        .collect();
+    shifts.into_iter().sum()
 }
 
 /// Total the vectors assigned to each cluster, and count how many landed there.
@@ -367,14 +392,21 @@ pub fn sum_rows_by_assignment(
     centroids: &mut [f32],
     cluster_sizes: &mut [u32],
     d: usize,
+    exec: Exec,
 ) {
-    let enough_input = assignments.len() * d >= SCATTER_PARALLEL_MIN_INPUT_ELEMENTS;
-    let enough_output = cluster_sizes.len() * d >= SCATTER_PARALLEL_MIN_OUTPUT_ELEMENTS;
-    if enough_input && enough_output {
+    if scatter_fans_out(assignments.len(), cluster_sizes.len(), d, exec) {
         sum_rows_by_assignment_parallel(vectors, assignments, centroids, cluster_sizes, d);
     } else {
         sum_rows_by_assignment_sequential(vectors, assignments, centroids, cluster_sizes, d);
     }
+}
+
+/// Whether a per-cluster scatter of `n_vectors` rows into `n_clusters` sums is
+/// allowed to fan out and large enough, on both sides, to repay it.
+fn scatter_fans_out(n_vectors: usize, n_clusters: usize, d: usize, exec: Exec) -> bool {
+    exec == Exec::Parallel
+        && n_vectors * d >= SCATTER_PARALLEL_MIN_INPUT_ELEMENTS
+        && n_clusters * d >= SCATTER_PARALLEL_MIN_OUTPUT_ELEMENTS
 }
 
 /// Single-threaded [`sum_rows_by_assignment`]: one pass, scattering each vector
@@ -470,10 +502,9 @@ pub fn accumulate_rows_by_assignment(
     centroids: &mut [f32],
     cluster_sizes: &mut [u32],
     d: usize,
+    exec: Exec,
 ) {
-    let enough_input = assignments.len() * d >= SCATTER_PARALLEL_MIN_INPUT_ELEMENTS;
-    let enough_output = cluster_sizes.len() * d >= SCATTER_PARALLEL_MIN_OUTPUT_ELEMENTS;
-    if enough_input && enough_output {
+    if scatter_fans_out(assignments.len(), cluster_sizes.len(), d, exec) {
         accumulate_rows_by_assignment_parallel(vectors, assignments, centroids, cluster_sizes, d);
     } else {
         accumulate_rows_by_assignment_sequential(vectors, assignments, centroids, cluster_sizes, d);
@@ -563,13 +594,13 @@ fn accumulate_vector(centroid: &mut [f32], vector: &[f32]) {
 /// Rows with a zero count keep their accumulated value — there is no mean to
 /// take — so a caller that cares about empty clusters has to repair them.
 ///
-/// Dispatches on matrix size between [`mean_rows_by_count_sequential`] and
-/// [`mean_rows_by_count_parallel`].
-pub fn mean_rows_by_count(rows: &mut [f32], counts: &[u32], d: usize) {
-    if counts.len() * d < SCALE_PARALLEL_MIN_ELEMENTS {
-        mean_rows_by_count_sequential(rows, counts, d);
-    } else {
+/// Under [`Exec::Parallel`], dispatches on matrix size between
+/// [`mean_rows_by_count_sequential`] and [`mean_rows_by_count_parallel`].
+pub fn mean_rows_by_count(rows: &mut [f32], counts: &[u32], d: usize, exec: Exec) {
+    if exec == Exec::Parallel && counts.len() * d >= SCALE_PARALLEL_MIN_ELEMENTS {
         mean_rows_by_count_parallel(rows, counts, d);
+    } else {
+        mean_rows_by_count_sequential(rows, counts, d);
     }
 }
 
@@ -604,13 +635,13 @@ fn mean_row(row: &mut [f32], count: u32) {
 ///
 /// An all-zero row stays zero rather than becoming NaN.
 ///
-/// Dispatches on matrix size between [`normalize_rows_l2_sequential`] and
-/// [`normalize_rows_l2_parallel`].
-pub fn normalize_rows_l2(rows: &mut [f32], n_rows: usize, d: usize) {
-    if n_rows * d < REDUCTION_PARALLEL_MIN_ELEMENTS {
-        normalize_rows_l2_sequential(rows, n_rows, d);
-    } else {
+/// Under [`Exec::Parallel`], dispatches on matrix size between
+/// [`normalize_rows_l2_sequential`] and [`normalize_rows_l2_parallel`].
+pub fn normalize_rows_l2(rows: &mut [f32], n_rows: usize, d: usize, exec: Exec) {
+    if exec == Exec::Parallel && n_rows * d >= REDUCTION_PARALLEL_MIN_ELEMENTS {
         normalize_rows_l2_parallel(rows, n_rows, d);
+    } else {
+        normalize_rows_l2_sequential(rows, n_rows, d);
     }
 }
 
@@ -704,11 +735,35 @@ mod tests {
         assert_eq!(centroid_shift_parallel(&new, &prev, 1, 2), 5.0);
     }
 
+    /// The shift decides when training stops, so it has to come out the same
+    /// however Rayon splits the rows: sequential and parallel runs of one
+    /// model must stop on the same pass.
+    #[test]
+    fn centroid_shift_variants_agree_bit_for_bit() {
+        let (k, d) = (4_099, 37);
+        let new = generate_random_vectors(k, d, -1.0, 1.0, 5);
+        let prev = generate_random_vectors(k, d, -1.0, 1.0, 6);
+        let sequential = centroid_shift_sequential(&new, &prev, k, d);
+
+        for threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let parallel = pool.install(|| centroid_shift_parallel(&new, &prev, k, d));
+            assert_eq!(
+                parallel.to_bits(),
+                sequential.to_bits(),
+                "{threads} threads"
+            );
+        }
+    }
+
     #[test]
     fn squared_norms_squares_without_rooting() {
         // (3,4) and (0,2): 25 and 4, not 5 and 2.
         let vectors = [3.0, 4.0, 0.0, 2.0];
-        assert_eq!(squared_norms(&vectors, 2, 2), [25.0, 4.0]);
+        assert_eq!(squared_norms(&vectors, 2, 2, Exec::Sequential), [25.0, 4.0]);
     }
 
     #[test]
@@ -716,7 +771,7 @@ mod tests {
         // Callers pass whole data buffers, which outlive the sample count they are
         // currently training.
         let vectors = [3.0, 4.0, 100.0, 100.0];
-        assert_eq!(squared_norms(&vectors, 1, 2), [25.0]);
+        assert_eq!(squared_norms(&vectors, 1, 2, Exec::Sequential), [25.0]);
     }
 
     #[test]
@@ -930,6 +985,7 @@ mod tests {
                 &mut got,
                 &mut got_sizes,
                 d,
+                Exec::Sequential,
             );
         }
         assert_eq!(got, expected);

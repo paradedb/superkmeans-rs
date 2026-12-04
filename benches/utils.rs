@@ -1,9 +1,9 @@
 //! Criterion benches for the shared numeric kernels in `superkmeans::utils`.
 //!
 //! One group per kernel, comparing a sequential pass against the rayon form to
-//! find where the fork-join starts paying for itself. Training calls these from a
-//! non-worker thread, so the parallel numbers include rayon's full entry cost:
-//! pushing the job to the pool queue and blocking on a latch.
+//! find where the fork-join starts paying for itself. The benches call these from
+//! a non-worker thread, so the parallel numbers include rayon's full entry cost:
+//! pushing the job to the global pool's queue and blocking on a latch.
 //!
 //! Every case is named for its shape, `n` vectors by `d` dimensions by `k`
 //! clusters, in that order and omitting whatever a kernel does not take — so
@@ -277,7 +277,12 @@ fn bench_normalize_rows_l2(c: &mut Criterion) {
 /// Nearest-centroid assignment against SOAR pairs (`lambda` 2), the secondary from a GEMM of unit
 /// residuals over every centroid (`two_gemm_soar`) or among the 64 nearest centroids of the first
 /// pass (`shortlist_soar`, assigner built outside the timed loop).
+///
+/// These functions fan out only from inside a pool, so each call is installed on one with a
+/// thread per available CPU.
 fn bench_soar(c: &mut Criterion) {
+    let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+
     let mut group = c.benchmark_group("soar");
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
@@ -292,20 +297,26 @@ fn bench_soar(c: &mut Criterion) {
         group.throughput(Throughput::Elements(n as u64));
 
         group.bench_function(BenchmarkId::new("assign", &id), |b| {
-            b.iter(|| black_box(assign(Matrix::new(black_box(&vectors), n, d), centers)));
+            b.iter(|| {
+                pool.install(|| black_box(assign(Matrix::new(black_box(&vectors), n, d), centers)))
+            });
         });
         group.bench_function(BenchmarkId::new("two_gemm_soar", &id), |b| {
             b.iter(|| {
-                black_box(assign_soar(
-                    Matrix::new(black_box(&vectors), n, d),
-                    centers,
-                    2.0,
-                ))
+                pool.install(|| {
+                    black_box(assign_soar(
+                        Matrix::new(black_box(&vectors), n, d),
+                        centers,
+                        2.0,
+                    ))
+                })
             });
         });
         let shortlist = SoarAssigner::with_candidates(centers, 2.0, 2, 64);
         group.bench_function(BenchmarkId::new("shortlist_soar", &id), |b| {
-            b.iter(|| black_box(shortlist.assign(Matrix::new(black_box(&vectors), n, d))));
+            b.iter(|| {
+                pool.install(|| black_box(shortlist.assign(Matrix::new(black_box(&vectors), n, d))))
+            });
         });
     }
 

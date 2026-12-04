@@ -7,9 +7,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 A Rust port of SuperKMeans for k-means clustering of high-dimensional vector
-embeddings. Training and assignment run in parallel using Rayon, with
-[ADSampling](https://github.com/gaoj0017/ADSampling)-style distance pruning.
-The default backend is pure Rust and needs no system BLAS.
+embeddings, with [ADSampling](https://github.com/gaoj0017/ADSampling)-style
+distance pruning. Training and assignment run on the calling thread by default
+and on a Rayon thread pool when you ask for one. The default backend is pure
+Rust and needs no system BLAS.
 
 [API documentation](https://docs.rs/superkmeans-rs) | [Examples](examples)
 
@@ -31,15 +32,14 @@ use superkmeans::{Matrix, SuperKMeans, make_blobs};
 let (n, d, k) = (10_000, 128, 100);
 let data = make_blobs(n, d, k, true, 1.0, 10.0, 42);
 
-let mut kmeans = SuperKMeans::new(k, d);
-let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
-let assignments = kmeans.assign(Matrix::new(&data, n, d), Matrix::new(&centroids, k, d));
-assert_eq!(assignments.len(), n);
+let kmeans = SuperKMeans::new(d);
+let trained = kmeans.train(&mut Matrix::new(&data, n, d), k).unwrap();
+assert_eq!(trained.centroids.len(), k * d);
+assert_eq!(trained.assignments.len(), n);
 ```
 
 Use [`SuperKMeansConfig`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.SuperKMeansConfig.html)
-to set iterations, seed, and pruning parameters. Set `RAYON_NUM_THREADS` to
-control parallelism, or run training in your own Rayon thread pool.
+to set iterations, seed, pruning parameters, and where the model computes.
 
 `train` takes a [`Dataset`](https://docs.rs/superkmeans-rs/latest/superkmeans/trait.Dataset.html).
 A [`Matrix`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.Matrix.html) or
@@ -48,6 +48,56 @@ Any other dataset is scanned once per pass.
 [`HierarchicalSuperKMeans`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html)
 splits clusters until they fit within the target leaf size and also supports streaming the
 initial partition. See the API docs and [examples](examples) for these workflows.
+
+## Parallelism
+
+A model computes on the thread that calls it. It starts no threads and never
+touches Rayon's global pool, so a process can hold any number of models and
+call them from any number of threads, one core per caller.
+
+To use more cores, set
+[`parallelism`](https://docs.rs/superkmeans-rs/latest/superkmeans/enum.Parallelism.html)
+in the config. The result is identical in every mode.
+
+```rust
+use std::sync::Arc;
+use superkmeans::{Parallelism, SuperKMeans, SuperKMeansConfig, rayon};
+
+let model = |parallelism| {
+    SuperKMeans::with_config(
+        128,
+        SuperKMeansConfig {
+            parallelism,
+            ..Default::default()
+        },
+    )
+};
+
+// A pool of 8 threads, or of one thread per available CPU, that the model owns.
+let eight = model(Parallelism::threads(8));
+let all_cpus = model(Parallelism::available());
+
+// One pool of yours that any number of models share.
+let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap());
+let first = model(Parallelism::Pool(Arc::clone(&pool)));
+let second = model(Parallelism::Pool(Arc::clone(&pool)));
+```
+
+| `parallelism` | Threads the model starts | Where the work runs |
+| --- | --- | --- |
+| `Parallelism::Sequential` (default) | none | the calling thread |
+| `Parallelism::Threads(n)` | `n`, for this model | the model's own pool |
+| `Parallelism::Pool(pool)` | none | the pool you passed |
+
+With a pool, the model's methods run all of their parallel work on it, so
+concurrent callers of the models that hold it share its threads. A streamed
+`Dataset` is still scanned on the calling thread. `superkmeans::rayon` is the
+Rayon the crate is built against, re-exported so that the pool you build has
+the type `Parallelism::Pool` takes.
+
+The functions that take no model (`assign`, `assign_soar`, `SoarAssigner`,
+`make_blobs`) follow the thread that calls them. They run on that thread, or
+across the Rayon pool it belongs to when called inside `pool.install(..)`.
 
 ## BLAS backends
 
@@ -65,10 +115,12 @@ For example, on macOS:
 superkmeans-rs = { version = "0.4", features = ["accelerate"] }
 ```
 
-The crate parallelizes with Rayon on every backend: it splits the large matrix
-products into batches and runs one backend call per batch. With `openblas`, it
-also sets OpenBLAS to a single thread for the whole process on first use, which
-affects any other OpenBLAS caller in the same process.
+The crate does its own batching on every backend: it splits the large matrix
+products into batches, runs one backend call per batch, and spreads the batches
+over the model's pool when it has one. With `openblas`, it also sets OpenBLAS to
+a single thread for the whole process on first use, which affects any other
+OpenBLAS caller in the same process. Accelerate decides its own threading,
+which `parallelism` does not control.
 
 ## Contributing
 

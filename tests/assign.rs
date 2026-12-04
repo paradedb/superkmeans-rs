@@ -7,9 +7,22 @@ use std::collections::HashSet;
 
 use superkmeans::batch::{find_nearest_neighbor, find_soar_assignments};
 use superkmeans::{
-    Matrix, SoarAssigner, SuperKMeans, SuperKMeansConfig, assign, assign_soar,
+    Exec, Matrix, SoarAssigner, SuperKMeans, SuperKMeansConfig, assign, assign_soar,
     assign_soar_replicas, generate_random_vectors, make_blobs, squared_norms,
 };
+
+/// Run `work` on the calling thread, or inside a Rayon pool of that many
+/// threads. The model-less functions follow whichever they are called from.
+fn on_threads<R: Send>(threads: Option<usize>, work: impl FnOnce() -> R + Send) -> R {
+    match threads {
+        None => work(),
+        Some(threads) => rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(work),
+    }
+}
 
 fn find_nearest_centroid_brute_force(
     point: &[f32],
@@ -52,8 +65,11 @@ fn each_point_assigned_to_nearest_centroid() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let centroids = kmeans
+        .train(&mut Matrix::new(&data, n, d), n_clusters)
+        .unwrap()
+        .centroids;
     let assignments = kmeans.assign(
         Matrix::new(&data, n, d),
         Matrix::new(&centroids, n_clusters, d),
@@ -96,8 +112,11 @@ fn each_point_assigned_to_nearest_centroid_high_dim() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let centroids = kmeans
+        .train(&mut Matrix::new(&data, n, d), n_clusters)
+        .unwrap()
+        .centroids;
     let assignments = kmeans.assign(
         Matrix::new(&data, n, d),
         Matrix::new(&centroids, n_clusters, d),
@@ -138,16 +157,15 @@ fn use_train_state_matches_brute_force() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let trained = kmeans
+        .train(&mut Matrix::new(&data, n, d), n_clusters)
+        .unwrap();
 
-    let fast = kmeans.assign_training_points(
-        Matrix::new(&data, n, d),
-        Matrix::new(&centroids, n_clusters, d),
-    );
+    let fast = kmeans.assign_training_points(Matrix::new(&data, n, d), &trained);
     let brute = kmeans.assign(
         Matrix::new(&data, n, d),
-        Matrix::new(&centroids, n_clusters, d),
+        Matrix::new(&trained.centroids, n_clusters, d),
     );
     assert_eq!(fast.len(), n);
     assert_eq!(brute.len(), n);
@@ -176,19 +194,18 @@ fn use_train_state_matches_brute_force_on_a_caller_side_sample() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
+    let kmeans = SuperKMeans::with_config(d, cfg);
 
     let sampled = n / 2;
     let sample = &data[..sampled * d];
-    let centroids = kmeans.train(&mut Matrix::new(sample, sampled, d)).unwrap();
+    let trained = kmeans
+        .train(&mut Matrix::new(sample, sampled, d), n_clusters)
+        .unwrap();
 
-    let fast = kmeans.assign_training_points(
-        Matrix::new(sample, sampled, d),
-        Matrix::new(&centroids, n_clusters, d),
-    );
+    let fast = kmeans.assign_training_points(Matrix::new(sample, sampled, d), &trained);
     let brute = kmeans.assign(
         Matrix::new(sample, sampled, d),
-        Matrix::new(&centroids, n_clusters, d),
+        Matrix::new(&trained.centroids, n_clusters, d),
     );
     assert_eq!(fast.len(), sampled);
     assert_eq!(brute.len(), sampled);
@@ -216,16 +233,15 @@ fn use_train_state_matches_brute_force_full() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let trained = kmeans
+        .train(&mut Matrix::new(&data, n, d), n_clusters)
+        .unwrap();
 
-    let fast = kmeans.assign_training_points(
-        Matrix::new(&data, n, d),
-        Matrix::new(&centroids, n_clusters, d),
-    );
+    let fast = kmeans.assign_training_points(Matrix::new(&data, n, d), &trained);
     let brute = kmeans.assign(
         Matrix::new(&data, n, d),
-        Matrix::new(&centroids, n_clusters, d),
+        Matrix::new(&trained.centroids, n_clusters, d),
     );
 
     let matches = fast.iter().zip(&brute).filter(|(a, b)| a == b).count();
@@ -250,8 +266,11 @@ fn all_clusters_non_empty() {
         unrotate_centroids: true,
         ..Default::default()
     };
-    let mut kmeans = SuperKMeans::with_config(n_clusters, d, cfg);
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d)).unwrap();
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let centroids = kmeans
+        .train(&mut Matrix::new(&data, n, d), n_clusters)
+        .unwrap()
+        .centroids;
     let assignments = kmeans.assign(
         Matrix::new(&data, n, d),
         Matrix::new(&centroids, n_clusters, d),
@@ -447,8 +466,8 @@ fn soar_primaries_equal_find_nearest_neighbor() {
     let (n, d, k) = (5_000, 32, 300);
     let data = generate_random_vectors(n, d, -1.0, 1.0, 7);
     let centroids = generate_random_vectors(k, d, -1.0, 1.0, 11);
-    let norms_x = squared_norms(&data, n, d);
-    let norms_y = squared_norms(&centroids, k, d);
+    let norms_x = squared_norms(&data, n, d, Exec::Sequential);
+    let norms_y = squared_norms(&centroids, k, d, Exec::Sequential);
     let mut nearest = vec![0_u32; n];
     let mut distances = vec![0.0_f32; n];
     let mut buf = Vec::new();
@@ -463,6 +482,7 @@ fn soar_primaries_equal_find_nearest_neighbor() {
         &mut nearest,
         &mut distances,
         &mut buf,
+        Exec::Sequential,
     );
     let mut primary = vec![0_u32; n];
     let mut secondary = vec![0_u32; n];
@@ -478,6 +498,7 @@ fn soar_primaries_equal_find_nearest_neighbor() {
         &mut primary,
         &mut secondary,
         &mut buf,
+        Exec::Sequential,
     );
     assert_eq!(primary, nearest);
     for candidates in [1, 8, k] {
@@ -504,7 +525,7 @@ fn soar_secondaries_minimize_the_objective() {
     let (n, d, k) = (3_000, 24, 200);
     let data = make_blobs(n, d, k, false, 1.0, 10.0, 5);
     let centroids = generate_random_vectors(k, d, -10.0, 10.0, 9);
-    let kmeans = SuperKMeans::new(k, d);
+    let kmeans = SuperKMeans::new(d);
     for lambda in [0.0_f32, 2.0] {
         let (primary, secondary) = kmeans.assign_soar(
             Matrix::new(&data, n, d),
@@ -569,8 +590,8 @@ fn soar_crosses_tile_boundaries() {
     let (n, d, k) = (9_000, 8, 2_100);
     let data = generate_random_vectors(n, d, -1.0, 1.0, 41);
     let centroids = generate_random_vectors(k, d, -1.0, 1.0, 43);
-    let norms_x = squared_norms(&data, n, d);
-    let norms_y = squared_norms(&centroids, k, d);
+    let norms_x = squared_norms(&data, n, d, Exec::Sequential);
+    let norms_y = squared_norms(&centroids, k, d, Exec::Sequential);
     let mut nearest = vec![0_u32; n];
     let mut distances = vec![0.0_f32; n];
     let mut buf = Vec::new();
@@ -585,6 +606,7 @@ fn soar_crosses_tile_boundaries() {
         &mut nearest,
         &mut distances,
         &mut buf,
+        Exec::Sequential,
     );
     let mut primary = vec![0_u32; n];
     let mut secondary = vec![0_u32; n];
@@ -600,6 +622,7 @@ fn soar_crosses_tile_boundaries() {
         &mut primary,
         &mut secondary,
         &mut buf,
+        Exec::Sequential,
     );
     assert_eq!(primary, nearest);
     assert_soar_optimal(&data, &centroids, n, k, d, 2.0, &primary, &secondary);
@@ -615,15 +638,15 @@ fn soar_large_centroid_set_is_deterministic_across_threads() {
     // The exhaustive pair, and three replicas among 64 candidates through the bounded heap.
     for (replicas, candidates) in [(2, None), (3, Some(64))] {
         let mut expected = None;
-        for threads in [1, 2, 8] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            let assignments =
-                pool.install(|| soar_with(vectors, centers, 2.0, replicas, candidates));
+        for threads in [None, Some(1), Some(2), Some(8)] {
+            let assignments = on_threads(threads, || {
+                soar_with(vectors, centers, 2.0, replicas, candidates)
+            });
             if let Some(expected) = &expected {
-                assert_eq!(&assignments, expected, "candidates {candidates:?}");
+                assert_eq!(
+                    &assignments, expected,
+                    "candidates {candidates:?}, threads {threads:?}"
+                );
                 continue;
             }
             let (primary, secondary) = &assignments;
@@ -737,12 +760,8 @@ fn soar_four_replicas_are_deterministic_across_tiles_and_threads() {
     let data = generate_random_vectors(n, d, -1.0, 1.0, 79);
     let centroids = generate_random_vectors(k, d, -1.0, 1.0, 83);
     let mut expected = None;
-    for threads in [1, 2, 8] {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-        let assignments = pool.install(|| {
+    for threads in [None, Some(1), Some(2), Some(8)] {
+        let assignments = on_threads(threads, || {
             assign_soar_replicas(
                 Matrix::new(&data, n, d),
                 Matrix::new(&centroids, k, d),
@@ -751,7 +770,7 @@ fn soar_four_replicas_are_deterministic_across_tiles_and_threads() {
             )
         });
         if let Some(expected) = &expected {
-            assert_eq!(&assignments, expected);
+            assert_eq!(&assignments, expected, "threads {threads:?}");
         } else {
             expected = Some(assignments);
         }

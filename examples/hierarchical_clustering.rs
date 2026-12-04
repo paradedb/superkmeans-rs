@@ -7,7 +7,8 @@ use std::env;
 use std::process::ExitCode;
 
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, SuperKMeans, TicToc, make_blobs,
+    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
+    TicToc, make_blobs,
 };
 
 fn print_usage(program: &str) {
@@ -50,24 +51,28 @@ fn main() -> ExitCode {
         target_leaf_size,
         ..Default::default()
     };
+    // A model computes on the calling thread unless told otherwise. This one
+    // gets a pool of its own, with a thread per available CPU.
+    cfg.base.parallelism = Parallelism::available();
     cfg.base.verbose = env::var("SUPERKMEANS_VERBOSE").is_ok();
-    let mut kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
 
     println!("Running HierarchicalSuperKMeans...");
     let mut timer = TicToc::new();
     timer.tic();
-    let centroids = kmeans.train(&mut Matrix::new(&data, n, d));
+    let trained = kmeans.train(&mut Matrix::new(&data, n, d));
     timer.toc();
     println!("Index built in: {} ms", timer.milliseconds());
-    println!("Clusters: {}", kmeans.base.n_clusters);
+    let n_clusters = trained.n_clusters();
+    println!("Clusters: {n_clusters}");
 
     let assignments = kmeans.assign(
         Matrix::new(&data, n, d),
-        Matrix::new(&centroids, kmeans.base.n_clusters, d),
+        Matrix::new(&trained.centroids, n_clusters, d),
     );
     println!("Got {} assignments", assignments.len());
 
-    let stats = SuperKMeans::cluster_balance_stats(&assignments, n, kmeans.base.n_clusters);
+    let stats = SuperKMeans::cluster_balance_stats(&assignments, n, n_clusters);
     println!(
         "Cluster balance: mean={:.1} min={} max={} cv={:.3}",
         stats.mean, stats.min, stats.max, stats.cv
