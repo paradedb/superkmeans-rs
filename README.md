@@ -60,7 +60,9 @@ to [`HierarchicalAssigner`](https://docs.rs/superkmeans-rs/latest/superkmeans/st
 (or [`HierarchicalSuperKMeans::assign_with_mode`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html#method.assign_with_mode) /
 [`assign_soar_with_mode`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html#method.assign_soar_with_mode))
 to choose between exhaustive search (`AssignmentMode::Exact`, default) and
-two-stage meso-to-fine routing (`AssignmentMode::Approximate { meso_probes }`):
+two-stage meso-to-fine routing (`AssignmentMode::Approximate { meso_probe_fraction }`),
+which computes distances against all meso centroids, orders them, and probes the
+nearest `ceil(n_meso * meso_probe_fraction)` meso clusters' fine centroids:
 
 ```rust
 use superkmeans::{
@@ -76,14 +78,16 @@ let trained = kmeans.train(&mut Matrix::new(&data, n, d));
 
 let assigner = HierarchicalAssigner::from_result(&trained);
 let exact = assigner.assign(matrix, AssignmentMode::Exact);
-let approx = assigner.assign(matrix, AssignmentMode::Approximate { meso_probes: 4 });
+let approx = assigner.assign(matrix, AssignmentMode::approximate());
 assert_eq!(exact.len(), n);
 assert_eq!(approx.len(), n);
 ```
 
-When `meso_probes >= n_meso`, approximate mode delegates directly to the exact
-search path. Both modes support nearest-centroid assignment and SOAR replica
-assignment, and produce identical results in sequential and parallel execution.
+`AssignmentMode::approximate()` probes 25% of the meso clusters by default
+(`DEFAULT_MESO_PROBE_FRACTION = 0.25`). When `meso_probe_fraction == 1.0`,
+approximate mode delegates directly to the exact search path. Both modes support
+nearest-centroid assignment and SOAR replica assignment, and produce identical
+results in sequential and parallel execution.
 
 ## Parallelism
 

@@ -9,12 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Configurable exact vs. approximate hierarchical assignment via `AssignmentMode` (`Exact` and `Approximate { meso_probes }`), `HierarchicalAssigner`, `HierarchicalSuperKMeans::assign_with_mode`, and `HierarchicalSuperKMeans::assign_soar_with_mode`, supporting both top-1 and SOAR replica assignment with bit-identical sequential and parallel execution.
+- Configurable exact vs. approximate hierarchical assignment via `AssignmentMode` (`Exact` and `Approximate { meso_probe_fraction }`, defaulting to `DEFAULT_MESO_PROBE_FRACTION = 0.25` via `AssignmentMode::approximate()`), `HierarchicalAssigner`, `HierarchicalSuperKMeans::assign_with_mode`, and `HierarchicalSuperKMeans::assign_soar_with_mode`, supporting both top-1 and SOAR replica assignment with bit-identical sequential and parallel execution.
 - Meso-to-fine routing metadata on `HierarchicalSuperKMeansResult` (`meso_centroids`, `meso_offsets`, `n_meso()`, `meso_fine_range()`) and `FineClusters` (`meso_centroid`) for both in-memory and streaming hierarchical training.
 - `Parallelism` configuration (`Sequential`, `Threads(n)`, `Pool(Arc<rayon::ThreadPool>)`) and re-exported `superkmeans::rayon` so models own or share thread pools without touching Rayon's global pool.
 - Unified `Dataset` trait with `Matrix`, `Vectors`, `Contiguous`, and `IterDataset` types for both in-memory and streaming training.
 - `SoarAssigner` and `assign_soar_replicas` for SOAR secondary centroid assignment.
-- `benches/ivf_recall.rs` CLI option `[meso_probes]` and `benches/cohere.rs` benchmarks comparing exact and approximate assignment.
+- `benches/ivf_recall.rs` CLI option `[meso_probe_fraction]` and `benches/cohere.rs` benchmarks comparing exact and approximate assignment.
 
 ### Changed
 

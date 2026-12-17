@@ -1094,7 +1094,7 @@ fn hierarchical_assigner_exact_and_full_probe_match_flat() {
         assigner.assign(
             vectors,
             AssignmentMode::Approximate {
-                meso_probes: n_meso,
+                meso_probe_fraction: 1.0,
             },
         ),
         flat_top1
@@ -1108,7 +1108,7 @@ fn hierarchical_assigner_exact_and_full_probe_match_flat() {
             vectors,
             &trained,
             AssignmentMode::Approximate {
-                meso_probes: n_meso + 5,
+                meso_probe_fraction: 1.0,
             },
         ),
         flat_top1
@@ -1123,7 +1123,7 @@ fn hierarchical_assigner_exact_and_full_probe_match_flat() {
         assigner.assign_soar(
             vectors,
             AssignmentMode::Approximate {
-                meso_probes: n_meso,
+                meso_probe_fraction: 1.0,
             },
             2.0,
             3,
@@ -1157,32 +1157,38 @@ fn hierarchical_assigner_multi_probe_improves_quality_and_matches_soar_primary()
 
     let mut prev_dist = f64::MAX;
     let mut prev_match = 0usize;
-    for probes in [1usize, 2, 4, 8, n_meso] {
+    for fraction in [0.10_f32, 0.25, 0.50, 0.75, 1.0] {
         let mode = AssignmentMode::Approximate {
-            meso_probes: probes,
+            meso_probe_fraction: fraction,
         };
         let got = assigner.assign(vectors, mode);
         let dist = mean_distortion(&data, &trained.centroids, &got, d);
         let matches = got.iter().zip(&exact).filter(|(a, b)| a == b).count();
         assert!(
             dist <= prev_dist * (1.0 + 1e-6),
-            "probes={probes}: distortion {dist} exceeded previous {prev_dist}"
+            "fraction={fraction}: distortion {dist} exceeded previous {prev_dist}"
         );
         assert!(
             matches >= prev_match,
-            "probes={probes}: exact matches {matches} dropped below {prev_match}"
+            "fraction={fraction}: exact matches {matches} dropped below {prev_match}"
         );
         prev_dist = dist;
         prev_match = matches;
 
         let (soar_primary, _) = assigner.assign_soar(vectors, mode, 2.0, 3, 16);
-        assert_eq!(soar_primary, got, "probes={probes}: bulk primary mismatch");
+        assert_eq!(
+            soar_primary, got,
+            "fraction={fraction}: bulk primary mismatch"
+        );
 
         for tiny_n in [1usize, 5] {
             let tiny = Matrix::new(&data[..tiny_n * d], tiny_n, d);
             let tiny_top1 = assigner.assign(tiny, mode);
             let (tiny_primary, _) = assigner.assign_soar(tiny, mode, 2.0, 3, 16);
-            assert_eq!(tiny_primary, tiny_top1, "probes={probes}, tiny_n={tiny_n}");
+            assert_eq!(
+                tiny_primary, tiny_top1,
+                "fraction={fraction}, tiny_n={tiny_n}"
+            );
         }
     }
     assert!((prev_dist - exact_dist).abs() < 1e-6);
@@ -1202,14 +1208,17 @@ fn hierarchical_assigner_soar_is_optimal_within_probed_mesos() {
     assert!(n_meso >= 4);
 
     let assigner = HierarchicalAssigner::from_result(&trained);
-    for (sample_n, probes, replicas, candidates) in [
-        (n, 2usize, 3usize, 8usize),
-        (n, 3usize, 4usize, 2usize),
-        (3usize, 2usize, 3usize, 8usize),
+    for (sample_n, fraction, replicas, candidates) in [
+        (n, 0.25_f32, 3usize, 8usize),
+        (n, 0.50_f32, 4usize, 2usize),
+        (3usize, 0.25_f32, 3usize, 8usize),
     ] {
+        let probes = ((n_meso as f32) * fraction)
+            .ceil()
+            .clamp(1.0, n_meso as f32) as usize;
         let vectors = Matrix::new(&data[..sample_n * d], sample_n, d);
         let mode = AssignmentMode::Approximate {
-            meso_probes: probes,
+            meso_probe_fraction: fraction,
         };
         let (primary, secondary) = assigner.assign_soar(vectors, mode, 2.0, replicas, candidates);
         let slots = replicas - 1;
@@ -1292,6 +1301,54 @@ fn hierarchical_assigner_soar_is_optimal_within_probed_mesos() {
 }
 
 #[test]
+fn hierarchical_assigner_fraction_probes_exact_meso_count() {
+    let d = 2usize;
+    let n_meso = 25usize;
+    let mut meso = Vec::with_capacity(n_meso * d);
+    let mut fine = Vec::with_capacity(n_meso * d);
+    let mut offsets = Vec::with_capacity(n_meso + 1);
+    offsets.push(0);
+    for m in 0..n_meso {
+        meso.extend_from_slice(&[m as f32, 0.0]);
+        let fx = if m == 4 {
+            0.1_f32
+        } else if m == 5 {
+            0.0_f32
+        } else {
+            100.0 + m as f32
+        };
+        fine.extend_from_slice(&[fx, 0.0]);
+        offsets.push(m + 1);
+    }
+
+    let assigner = HierarchicalAssigner::new(
+        Matrix::new(&meso, n_meso, d),
+        Matrix::new(&fine, n_meso, d),
+        &offsets,
+    );
+    let query = [0.0_f32, 0.0];
+    let qm = Matrix::new(&query, 1, d);
+    assert_eq!(
+        assigner.assign(
+            qm,
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.20,
+            },
+        ),
+        vec![4]
+    );
+    assert_eq!(
+        assigner.assign(
+            qm,
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.24,
+            },
+        ),
+        vec![5]
+    );
+}
+
+#[test]
 fn hierarchical_assigner_edge_cases() {
     let d = 4usize;
     let meso = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0];
@@ -1303,13 +1360,20 @@ fn hierarchical_assigner_edge_cases() {
     let empty = Matrix::new(&[], 0, d);
     assert!(
         assigner
-            .assign(empty, AssignmentMode::Approximate { meso_probes: 1 })
+            .assign(
+                empty,
+                AssignmentMode::Approximate {
+                    meso_probe_fraction: 0.5,
+                },
+            )
             .is_empty()
     );
     assert_eq!(
         assigner.assign_soar(
             empty,
-            AssignmentMode::Approximate { meso_probes: 1 },
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.5,
+            },
             2.0,
             3,
             4
@@ -1320,7 +1384,9 @@ fn hierarchical_assigner_edge_cases() {
     let near_meso0 = vec![0.1, 0.0, 0.0, 0.0];
     let (p, s) = assigner.assign_soar(
         Matrix::new(&near_meso0, 1, d),
-        AssignmentMode::Approximate { meso_probes: 1 },
+        AssignmentMode::Approximate {
+            meso_probe_fraction: 0.5,
+        },
         2.0,
         3,
         4,
@@ -1330,7 +1396,9 @@ fn hierarchical_assigner_edge_cases() {
 
     let (p_zero_cand, s_zero_cand) = assigner.assign_soar(
         Matrix::new(&near_meso0, 1, d),
-        AssignmentMode::Approximate { meso_probes: 2 },
+        AssignmentMode::Approximate {
+            meso_probe_fraction: 1.0,
+        },
         2.0,
         2,
         0,
@@ -1340,7 +1408,9 @@ fn hierarchical_assigner_edge_cases() {
 
     let (p_one_rep, s_one_rep) = assigner.assign_soar(
         Matrix::new(&near_meso0, 1, d),
-        AssignmentMode::Approximate { meso_probes: 1 },
+        AssignmentMode::Approximate {
+            meso_probe_fraction: 0.5,
+        },
         2.0,
         1,
         4,
@@ -1350,17 +1420,23 @@ fn hierarchical_assigner_edge_cases() {
 }
 
 #[test]
-#[should_panic(expected = "meso_probes must be positive")]
-fn hierarchical_assigner_rejects_zero_probes() {
+fn hierarchical_assigner_rejects_invalid_probe_fractions() {
     let meso = vec![0.0_f32; 4];
     let fine = vec![0.0_f32; 4];
     let offsets = vec![0, 1];
     let assigner =
         HierarchicalAssigner::new(Matrix::new(&meso, 1, 4), Matrix::new(&fine, 1, 4), &offsets);
-    let _ = assigner.assign(
-        Matrix::new(&[0.0; 4], 1, 4),
-        AssignmentMode::Approximate { meso_probes: 0 },
-    );
+    for bad in [0.0_f32, -0.25, 1.01, f32::NAN, f32::INFINITY] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assigner.assign(
+                Matrix::new(&[0.0; 4], 1, 4),
+                AssignmentMode::Approximate {
+                    meso_probe_fraction: bad,
+                },
+            )
+        }));
+        assert!(result.is_err(), "expected panic for fraction {bad}");
+    }
 }
 
 #[test]

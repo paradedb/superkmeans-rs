@@ -103,11 +103,18 @@ fn model_less_functions_agree_inside_and_outside_a_pool() {
             assign_soar_replicas(vectors, centroids, 2.0, 3),
             SoarAssigner::with_candidates(centroids, 2.0, 3, 16).assign(vectors),
             routed.assign(vectors, AssignmentMode::Exact),
-            routed.assign(vectors, AssignmentMode::Approximate { meso_probes: 3 }),
+            routed.assign(
+                vectors,
+                AssignmentMode::Approximate {
+                    meso_probe_fraction: 0.25,
+                },
+            ),
             routed.assign_soar(vectors, AssignmentMode::Exact, 2.0, 3, 16),
             routed.assign_soar(
                 vectors,
-                AssignmentMode::Approximate { meso_probes: 3 },
+                AssignmentMode::Approximate {
+                    meso_probe_fraction: 0.25,
+                },
                 2.0,
                 3,
                 16,

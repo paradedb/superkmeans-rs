@@ -168,16 +168,22 @@ fn bench_assign(c: &mut Criterion) {
     for (label, mode) in [
         ("Exact", AssignmentMode::Exact),
         (
-            "Approximate_p1",
-            AssignmentMode::Approximate { meso_probes: 1 },
+            "Approximate_10pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.10,
+            },
         ),
         (
-            "Approximate_p4",
-            AssignmentMode::Approximate { meso_probes: 4 },
+            "Approximate_25pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.25,
+            },
         ),
         (
-            "Approximate_p8",
-            AssignmentMode::Approximate { meso_probes: 8 },
+            "Approximate_50pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.50,
+            },
         ),
     ] {
         group.bench_function(

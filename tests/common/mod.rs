@@ -106,7 +106,9 @@ pub fn every_model_operation(
             .push(hier.assign(matrix(), Matrix::new(&run.centroids, run.n_clusters(), d)));
         for mode in [
             AssignmentMode::Exact,
-            AssignmentMode::Approximate { meso_probes: 3 },
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.25,
+            },
         ] {
             out.indices
                 .push(hier.assign_with_mode(matrix(), &run, mode));

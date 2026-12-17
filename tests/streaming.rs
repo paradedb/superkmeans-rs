@@ -203,7 +203,12 @@ fn hierarchical_trains_from_an_iterator() {
         &meso_offsets,
     );
     let vectors = Matrix::new(&data, n, d);
-    let routed = assigner.assign(vectors, AssignmentMode::Approximate { meso_probes: 4 });
+    let routed = assigner.assign(
+        vectors,
+        AssignmentMode::Approximate {
+            meso_probe_fraction: 0.25,
+        },
+    );
     let routed_distortion = distortion(&data, d, &centroids, &routed);
     assert!(
         routed_distortion <= reference_distortion * 1.1,
@@ -211,7 +216,9 @@ fn hierarchical_trains_from_an_iterator() {
     );
     let (soar_primary, soar_secondary) = assigner.assign_soar(
         vectors,
-        AssignmentMode::Approximate { meso_probes: 4 },
+        AssignmentMode::Approximate {
+            meso_probe_fraction: 0.25,
+        },
         2.0,
         3,
         16,

@@ -3,7 +3,7 @@
 //! function of how many lists a query probes.
 //!
 //! Usage:
-//!   cargo bench --bench ivf_recall -- [n] [queries] [train_fraction] [meso_probes]
+//!   cargo bench --bench ivf_recall -- [n] [queries] [train_fraction] [meso_probe_fraction]
 //!
 //! Falls back to synthetic blobs if the Cohere dataset is missing.
 
@@ -72,8 +72,10 @@ fn main() {
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let n_queries: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
     let train_fraction: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-    let assign_mode = match args.get(4).and_then(|s| s.parse::<usize>().ok()) {
-        Some(meso_probes) => AssignmentMode::Approximate { meso_probes },
+    let assign_mode = match args.get(4).and_then(|s| s.parse::<f32>().ok()) {
+        Some(meso_probe_fraction) => AssignmentMode::Approximate {
+            meso_probe_fraction,
+        },
         None => AssignmentMode::Exact,
     };
 

@@ -25,16 +25,41 @@ use crate::parallelism::Exec;
 use crate::superkmeans::{SuperKMeans, SuperKMeansConfig, SuperKMeansIterationStats};
 use crate::utils::{normalize_rows_l2_sequential, squared_norms};
 
+/// Default fraction of meso clusters probed by [`AssignmentMode::Approximate`].
+pub const DEFAULT_MESO_PROBE_FRACTION: f32 = 0.25;
+
 /// How hierarchical assignment searches fine centroids.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AssignmentMode {
     /// Exact nearest-centroid search across all fine centroids.
     #[default]
     Exact,
-    /// Two-stage meso-to-fine routing: score all meso centroids, then search
-    /// only the fine centroids owned by the `meso_probes` nearest meso
-    /// clusters.
-    Approximate { meso_probes: usize },
+    /// Two-stage meso-to-fine routing: compute distances to all meso
+    /// centroids, order them, and search only the fine centroids owned by the
+    /// nearest `ceil(n_meso * meso_probe_fraction)` meso clusters (at least 1).
+    Approximate { meso_probe_fraction: f32 },
+}
+
+impl AssignmentMode {
+    /// Approximate assignment using [`DEFAULT_MESO_PROBE_FRACTION`].
+    pub fn approximate() -> Self {
+        Self::Approximate {
+            meso_probe_fraction: DEFAULT_MESO_PROBE_FRACTION,
+        }
+    }
+}
+
+fn resolve_meso_probes(meso_probe_fraction: f32, n_meso: usize) -> usize {
+    assert!(
+        meso_probe_fraction.is_finite() && meso_probe_fraction > 0.0 && meso_probe_fraction <= 1.0,
+        "meso_probe_fraction must be in (0.0, 1.0], got {meso_probe_fraction}"
+    );
+    if n_meso == 0 {
+        return 1;
+    }
+    ((n_meso as f32) * meso_probe_fraction)
+        .ceil()
+        .clamp(1.0, n_meso as f32) as usize
 }
 
 /// Config for hierarchical training: [`SuperKMeansConfig`] plus the split knobs.
@@ -346,7 +371,7 @@ impl HierarchicalSuperKMeans {
     ///
     /// Panics if `vectors.d()` differs from this model, `trained` has invalid
     /// routing metadata, or `mode` is [`AssignmentMode::Approximate`] with
-    /// `meso_probes == 0`.
+    /// `meso_probe_fraction` outside `(0.0, 1.0]`.
     pub fn assign_with_mode(
         &self,
         vectors: Matrix<'_>,
@@ -382,8 +407,10 @@ impl HierarchicalSuperKMeans {
                     );
                     out
                 }
-                AssignmentMode::Approximate { meso_probes } => {
-                    assert!(meso_probes > 0, "meso_probes must be positive");
+                AssignmentMode::Approximate {
+                    meso_probe_fraction,
+                } => {
+                    let meso_probes = resolve_meso_probes(meso_probe_fraction, n_meso);
                     let norms_meso = squared_norms(meso.as_slice(), n_meso, d, exec);
                     let mut out = vec![0_u32; vectors.n()];
                     batch::find_nearest_neighbor_routed(
@@ -415,7 +442,8 @@ impl HierarchicalSuperKMeans {
     ///
     /// Panics if `vectors.d()` differs from this model, `replicas == 0`,
     /// `trained` has invalid routing metadata, or `mode` is
-    /// [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    /// [`AssignmentMode::Approximate`] with `meso_probe_fraction` outside
+    /// `(0.0, 1.0]`.
     pub fn assign_soar_with_mode(
         &self,
         vectors: Matrix<'_>,
@@ -473,8 +501,10 @@ impl HierarchicalSuperKMeans {
                         );
                     }
                 }
-                AssignmentMode::Approximate { meso_probes } => {
-                    assert!(meso_probes > 0, "meso_probes must be positive");
+                AssignmentMode::Approximate {
+                    meso_probe_fraction,
+                } => {
+                    let meso_probes = resolve_meso_probes(meso_probe_fraction, n_meso);
                     let norms_meso = squared_norms(meso.as_slice(), n_meso, d, exec);
                     batch::find_soar_replica_assignments_routed(
                         vectors.as_slice(),
@@ -893,7 +923,8 @@ impl<'a> HierarchicalAssigner<'a> {
     /// # Panics
     ///
     /// Panics if `vectors.d()` differs from the centroids or `mode` is
-    /// [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    /// [`AssignmentMode::Approximate`] with `meso_probe_fraction` outside
+    /// `(0.0, 1.0]`.
     pub fn assign(&self, vectors: Matrix<'_>, mode: AssignmentMode) -> Vec<u32> {
         let d = self.fine_centroids.d();
         assert_eq!(
@@ -905,6 +936,7 @@ impl<'a> HierarchicalAssigner<'a> {
         let exec = Exec::current();
         let n_x = vectors.n();
         let n_fine = self.fine_centroids.n();
+        let n_meso = self.meso_centroids.n();
         let norms_x = squared_norms(vectors.as_slice(), n_x, d, exec);
         let mut out = vec![0_u32; n_x];
         match mode {
@@ -924,15 +956,17 @@ impl<'a> HierarchicalAssigner<'a> {
                     exec,
                 );
             }
-            AssignmentMode::Approximate { meso_probes } => {
-                assert!(meso_probes > 0, "meso_probes must be positive");
+            AssignmentMode::Approximate {
+                meso_probe_fraction,
+            } => {
+                let meso_probes = resolve_meso_probes(meso_probe_fraction, n_meso);
                 batch::find_nearest_neighbor_routed(
                     vectors.as_slice(),
                     self.meso_centroids.as_slice(),
                     self.fine_centroids.as_slice(),
                     self.meso_offsets,
                     n_x,
-                    self.meso_centroids.n(),
+                    n_meso,
                     n_fine,
                     d,
                     &norms_x,
@@ -953,7 +987,8 @@ impl<'a> HierarchicalAssigner<'a> {
     /// # Panics
     ///
     /// Panics if `vectors.d()` differs from the centroids, `replicas == 0`, or
-    /// `mode` is [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    /// `mode` is [`AssignmentMode::Approximate`] with `meso_probe_fraction`
+    /// outside `(0.0, 1.0]`.
     pub fn assign_soar(
         &self,
         vectors: Matrix<'_>,
@@ -973,6 +1008,7 @@ impl<'a> HierarchicalAssigner<'a> {
         let exec = Exec::current();
         let n_x = vectors.n();
         let n_fine = self.fine_centroids.n();
+        let n_meso = self.meso_centroids.n();
         let norms_x = squared_norms(vectors.as_slice(), n_x, d, exec);
         let mut primary = vec![0_u32; n_x];
         let mut secondary = vec![u32::MAX; n_x * (replicas - 1)];
@@ -1011,15 +1047,17 @@ impl<'a> HierarchicalAssigner<'a> {
                     );
                 }
             }
-            AssignmentMode::Approximate { meso_probes } => {
-                assert!(meso_probes > 0, "meso_probes must be positive");
+            AssignmentMode::Approximate {
+                meso_probe_fraction,
+            } => {
+                let meso_probes = resolve_meso_probes(meso_probe_fraction, n_meso);
                 batch::find_soar_replica_assignments_routed(
                     vectors.as_slice(),
                     self.meso_centroids.as_slice(),
                     self.fine_centroids.as_slice(),
                     self.meso_offsets,
                     n_x,
-                    self.meso_centroids.n(),
+                    n_meso,
                     n_fine,
                     d,
                     &norms_x,
@@ -1848,5 +1886,22 @@ mod tests {
         }
         let fine = angular_kmeans.train_meso_cluster(&mut Matrix::new(&two_d, 100, 2));
         assert_close(&fine.meso_centroid, &[0.6, 0.8]);
+    }
+
+    #[test]
+    fn resolve_meso_probes_computes_ceiling_fraction() {
+        assert_eq!(resolve_meso_probes(0.20, 25), 5);
+        assert_eq!(resolve_meso_probes(0.25, 25), 7);
+        assert_eq!(resolve_meso_probes(0.25, 78), 20);
+        assert_eq!(resolve_meso_probes(1.0, 25), 25);
+        assert_eq!(resolve_meso_probes(0.01, 25), 1);
+        assert_eq!(resolve_meso_probes(f32::MIN_POSITIVE, 25), 1);
+        assert_eq!(resolve_meso_probes(0.25, 0), 1);
+        assert_eq!(
+            AssignmentMode::approximate(),
+            AssignmentMode::Approximate {
+                meso_probe_fraction: DEFAULT_MESO_PROBE_FRACTION,
+            }
+        );
     }
 }
