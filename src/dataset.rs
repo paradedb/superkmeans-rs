@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use crate::matrix::{Matrix, Vectors};
+use crate::matrix::{Matrix, MatrixMut, Vectors};
 
 /// One contiguous `n × d` sample from [`Dataset::contiguous`].
 pub enum Contiguous<'a> {
@@ -10,6 +10,8 @@ pub enum Contiguous<'a> {
     Borrowed(Matrix<'a>),
     /// Owned block. Training rotates [`Vectors::data`] in place.
     Owned(&'a mut Vectors),
+    /// Lent block. Training rotates it in place.
+    Lent(MatrixMut<'a>),
 }
 
 impl Contiguous<'_> {
@@ -17,6 +19,7 @@ impl Contiguous<'_> {
         match self {
             Self::Borrowed(matrix) => *matrix,
             Self::Owned(vectors) => vectors.as_matrix(),
+            Self::Lent(matrix) => matrix.as_matrix(),
         }
     }
 }
@@ -40,8 +43,8 @@ pub trait Dataset {
 
     /// The whole sample when it is one contiguous block.
     ///
-    /// The default is [`None`], and training streams. [`Matrix`] and [`Vectors`]
-    /// return themselves.
+    /// The default is [`None`], and training streams. [`Matrix`], [`MatrixMut`]
+    /// and [`Vectors`] return themselves.
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
         None
     }
@@ -121,6 +124,21 @@ impl Dataset for Vectors {
 
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
         Some(Contiguous::Owned(self))
+    }
+}
+
+impl Dataset for MatrixMut<'_> {
+    type Error = Infallible;
+
+    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+        if !self.as_matrix().is_empty() {
+            f(self.as_matrix());
+        }
+        Ok(())
+    }
+
+    fn contiguous(&mut self) -> Option<Contiguous<'_>> {
+        Some(Contiguous::Lent(self.reborrow()))
     }
 }
 

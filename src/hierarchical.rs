@@ -234,7 +234,7 @@ impl HierarchicalSuperKMeans {
     /// Cluster one contiguous sample into fine clusters.
     ///
     /// A borrowed [`Matrix`] is left unchanged. An owned [`Vectors`](crate::Vectors)
-    /// is rotated in place.
+    /// or a lent [`MatrixMut`](crate::MatrixMut) is rotated in place.
     ///
     /// # Panics
     ///
@@ -375,7 +375,9 @@ impl HierarchicalSuperKMeans {
     ///
     /// A borrowed block is left unchanged, so the caller can write the original
     /// vectors out in [`FineClusters::order`]. An owned [`Vectors`](crate::Vectors)
-    /// is rotated in place. Separate meso clusters can be trained in parallel.
+    /// or a lent [`MatrixMut`](crate::MatrixMut) is rotated in place, and the first
+    /// split copies out the rows of each child it splits further, or of both halves
+    /// when it bisects. Separate meso clusters can be trained in parallel.
     ///
     /// # Panics
     ///
@@ -919,7 +921,7 @@ impl PartitionScratch {
 mod tests {
     use super::*;
     use crate::utils::make_blobs;
-    use crate::{IterDataset, Parallelism};
+    use crate::{IterDataset, MatrixMut, Parallelism, Vectors};
 
     fn assert_close(got: &[f32], expected: &[f32]) {
         assert_eq!(got.len(), expected.len());
@@ -1304,6 +1306,28 @@ mod tests {
 
         assert_eq!(first.cluster_sizes, second.cluster_sizes);
         assert_eq!(first.centroids, second.centroids);
+    }
+
+    /// Training in the caller's buffer makes the clusters training on a copy does.
+    #[test]
+    fn a_meso_cluster_trains_the_same_in_place() {
+        let (n, d) = (3_000usize, 32usize);
+        let data = make_blobs(n, d, 40, true, 1.0, 10.0, 42);
+        for rotated in [false, true] {
+            let mut config = config(32);
+            config.base.data_already_rotated = rotated;
+            let model = HierarchicalSuperKMeans::with_config(d, config);
+            let copied = model.train_meso_cluster(&mut Matrix::new(&data, n, d));
+            let mut lent = data.clone();
+            for in_place in [
+                model.train_meso_cluster(&mut MatrixMut::new(&mut lent, n, d)),
+                model.train_meso_cluster(&mut Vectors::new(data.clone(), d)),
+            ] {
+                assert_eq!(in_place.centroids, copied.centroids);
+                assert_eq!(in_place.offsets, copied.offsets);
+                assert_eq!(in_place.order, copied.order);
+            }
+        }
     }
 
     #[test]

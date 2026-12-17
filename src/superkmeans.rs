@@ -464,8 +464,8 @@ impl SuperKMeans {
 
     /// Cluster `data` into `n_clusters` groups.
     ///
-    /// A [`Matrix`] or [`Vectors`](crate::Vectors) is trained in memory, and an
-    /// owned [`Vectors`](crate::Vectors) is rotated in place. Any other
+    /// A [`Matrix`], [`MatrixMut`](crate::MatrixMut) or [`Vectors`](crate::Vectors)
+    /// is trained in memory, the last two rotated in place. Any other
     /// [`Dataset`] is scanned on the calling thread, and each batch it yields
     /// is clustered where the model computes.
     ///
@@ -705,29 +705,31 @@ impl SuperKMeans {
 
     /// Run `body` over the block's rows in the pruning domain.
     ///
-    /// A borrowed block is copied. An owned block is rotated in place and
-    /// keeps whatever `body` leaves in it.
+    /// A borrowed block is copied. An owned or lent block is rotated in place
+    /// and keeps whatever `body` leaves in it.
     pub(crate) fn with_rotated<R>(
         &self,
         block: Contiguous<'_>,
         exec: Exec,
         body: impl FnOnce(&mut [f32]) -> R,
     ) -> R {
-        match block {
-            Contiguous::Borrowed(matrix) => body(&mut self.to_pruning_domain(
-                matrix.as_slice(),
-                matrix.n(),
-                self.rotates(),
-                exec,
-            )),
-            Contiguous::Owned(vectors) => {
-                if self.rotates() {
-                    let n = vectors.n();
-                    self.pruner.rotate_in_place(&mut vectors.data, n, exec);
-                }
-                body(&mut vectors.data)
+        let rows = match block {
+            Contiguous::Borrowed(matrix) => {
+                return body(&mut self.to_pruning_domain(
+                    matrix.as_slice(),
+                    matrix.n(),
+                    self.rotates(),
+                    exec,
+                ));
             }
+            Contiguous::Owned(vectors) => &mut vectors.data[..],
+            Contiguous::Lent(matrix) => matrix.into_slice(),
+        };
+        if self.rotates() {
+            let n = rows.len() / self.d;
+            self.pruner.rotate_in_place(rows, n, exec);
         }
+        body(rows)
     }
 
     /// Pruning-domain centroids as training returns them: unrotated when

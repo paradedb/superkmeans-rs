@@ -87,48 +87,19 @@ impl ADSamplingPruner {
             });
     }
 
-    /// In-place `rotate`: rewrites `data` block-by-block through a bounded
-    /// scratch buffer instead of a second full-size allocation.
+    /// In-place `rotate`: each mini-batch of rows is rotated into a buffer of its
+    /// task and copied back, so beside `data` only a mini-batch per thread is held.
     pub fn rotate_in_place(&self, data: &mut [f32], n: usize, exec: Exec) {
-        self.rotate_in_place_blocked(data, n, 8 << 20, exec);
-    }
-
-    fn rotate_in_place_blocked(
-        &self,
-        data: &mut [f32],
-        n: usize,
-        scratch_bytes: usize,
-        exec: Exec,
-    ) {
         let d = self.num_dimensions;
         debug_assert!(data.len() >= n * d);
         let matrix = self.matrix();
-        let block_rows = (scratch_bytes / (d * 4)).clamp(1, n.max(1));
-        let mini_rows = MINI_BATCH_SIZE.min(block_rows).max(1);
-        let mut scratch = vec![0.0_f32; block_rows * d];
-        for chunk in data[..n * d].chunks_mut(block_rows * d) {
-            let rows = chunk.len() / d;
-            exec.chunks_mut(&mut scratch[..rows * d], mini_rows * d)
-                .enumerate()
-                .for_each(|(mb, scratch_sub)| {
-                    let r = mb * mini_rows;
-                    let sub_rows = scratch_sub.len() / d;
-                    gemm::sgemm_ld(
-                        false,
-                        true,
-                        sub_rows,
-                        d,
-                        d,
-                        &chunk[r * d..(r + sub_rows) * d],
-                        d,
-                        matrix,
-                        d,
-                        scratch_sub,
-                        d,
-                    );
-                });
-            chunk.copy_from_slice(&scratch[..rows * d]);
-        }
+        exec.chunks_mut(&mut data[..n * d], MINI_BATCH_SIZE * d)
+            .for_each_init(Vec::new, |rotated, chunk| {
+                let rows = chunk.len() / d;
+                rotated.resize(chunk.len(), 0.0_f32);
+                gemm::sgemm_ld(false, true, rows, d, d, chunk, d, matrix, d, rotated, d);
+                chunk.copy_from_slice(rotated);
+            });
     }
 
     /// out = rotated * matrix   (inverse of `rotate` for orthonormal matrix).
@@ -326,24 +297,16 @@ mod tests {
     #[test]
     fn rotate_in_place_matches_rotate() {
         let d = 64;
-        let n = 100;
+        // Whole mini-batches and part of one.
+        let n = 2 * MINI_BATCH_SIZE + 100;
         let pruner = ADSamplingPruner::new(d, 2.1, 42);
         let original = generate_random_vectors(n, d, -1.0, 1.0, 7);
         let mut expected = vec![0.0_f32; n * d];
         pruner.rotate(&original, &mut expected, n, Exec::Sequential);
 
-        // Small scratch forces multiple blocks (8 rows per block).
         let mut in_place = original.clone();
-        pruner.rotate_in_place_blocked(&mut in_place, n, 8 * d * 4, Exec::Sequential);
-        for i in 0..n * d {
-            let e = (expected[i] - in_place[i]).abs();
-            assert!(e < 1e-5, "mismatch at {i}: {e}");
-        }
-
-        // Default scratch (single block at this size).
-        let mut single_block = original.clone();
-        pruner.rotate_in_place(&mut single_block, n, Exec::Sequential);
-        assert_eq!(single_block, expected);
+        pruner.rotate_in_place(&mut in_place, n, Exec::Sequential);
+        assert_eq!(in_place, expected);
     }
 
     #[test]
