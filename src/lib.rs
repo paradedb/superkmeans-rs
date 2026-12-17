@@ -46,8 +46,9 @@ pub mod utils;
 pub use common::{DistanceFunction, KnnCandidate};
 pub use dataset::{Contiguous, Dataset, IterDataset};
 pub use hierarchical::{
-    FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig,
-    HierarchicalSuperKMeansIterationStats, HierarchicalSuperKMeansResult, MesoPartition,
+    AssignmentMode, FineClusters, HierarchicalAssigner, HierarchicalSuperKMeans,
+    HierarchicalSuperKMeansConfig, HierarchicalSuperKMeansIterationStats,
+    HierarchicalSuperKMeansResult, MesoPartition,
 };
 pub use matrix::{Matrix, MatrixChunks, Vectors};
 pub use parallelism::{Exec, Parallelism};

@@ -17,12 +17,25 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use crate::batch;
 use crate::common::HIERARCHICAL_PRUNER_INITIAL_THRESHOLD;
 use crate::dataset::{Contiguous, Dataset};
 use crate::matrix::Matrix;
 use crate::parallelism::Exec;
 use crate::superkmeans::{SuperKMeans, SuperKMeansConfig, SuperKMeansIterationStats};
 use crate::utils::{normalize_rows_l2_sequential, squared_norms};
+
+/// How hierarchical assignment searches fine centroids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssignmentMode {
+    /// Exact nearest-centroid search across all fine centroids.
+    #[default]
+    Exact,
+    /// Two-stage meso-to-fine routing: score all meso centroids, then search
+    /// only the fine centroids owned by the `meso_probes` nearest meso
+    /// clusters.
+    Approximate { meso_probes: usize },
+}
 
 /// Config for hierarchical training: [`SuperKMeansConfig`] plus the split knobs.
 #[derive(Clone, Debug)]
@@ -112,6 +125,9 @@ impl MesoPartition {
 /// clusters of one meso cluster.
 #[derive(Clone, Debug)]
 pub struct FineClusters {
+    /// Centroid of this meso cluster, length `d`; unrotated when
+    /// `unrotate_centroids` is set, as for [`Self::centroids`].
+    pub meso_centroid: Vec<f32>,
     /// Row-major fine centroids, `n_fine × d`; unrotated when
     /// `unrotate_centroids` is set, as for [`HierarchicalSuperKMeans::train`].
     pub centroids: Vec<f32>,
@@ -178,6 +194,12 @@ pub struct HierarchicalSuperKMeansResult {
     pub centroids: Vec<f32>,
     /// Training rows per fine cluster.
     pub cluster_sizes: Vec<u32>,
+    /// Row-major meso centroids, `n_meso × d`, in the same domain as
+    /// [`Self::centroids`].
+    pub meso_centroids: Vec<f32>,
+    /// `n_meso + 1` boundaries into [`Self::centroids`]: meso cluster `m` owns
+    /// fine centroids `meso_offsets[m]..meso_offsets[m + 1]`.
+    pub meso_offsets: Vec<usize>,
     pub iteration_stats: HierarchicalSuperKMeansIterationStats,
 }
 
@@ -185,6 +207,22 @@ impl HierarchicalSuperKMeansResult {
     pub fn n_clusters(&self) -> usize {
         self.cluster_sizes.len()
     }
+
+    pub fn n_meso(&self) -> usize {
+        self.meso_offsets.len() - 1
+    }
+
+    /// Fine-centroid index range owned by meso cluster `m`.
+    pub fn meso_fine_range(&self, m: usize) -> Range<usize> {
+        self.meso_offsets[m]..self.meso_offsets[m + 1]
+    }
+}
+
+struct ClusterOutput {
+    centroids: Vec<f32>,
+    sizes: Vec<u32>,
+    meso_centroids: Vec<f32>,
+    meso_offsets: Vec<usize>,
 }
 
 impl HierarchicalSuperKMeans {
@@ -237,20 +275,21 @@ impl HierarchicalSuperKMeans {
         };
         self.with_rows(block, |rows, scratch, exec| {
             let mut iteration_stats = HierarchicalSuperKMeansIterationStats::default();
-            let (centroids, cluster_sizes) =
-                self.cluster(rows, scratch, &mut iteration_stats, exec);
+            let output = self.cluster(rows, scratch, &mut iteration_stats, exec);
 
             if self.skm.config().verbose {
                 println!(
                     "HierarchicalSuperKMeans: n_clusters={}, target_leaf_size={}",
-                    cluster_sizes.len(),
+                    output.sizes.len(),
                     self.target_leaf_size
                 );
             }
 
             HierarchicalSuperKMeansResult {
-                centroids: self.skm.output_centroids(centroids, exec),
-                cluster_sizes,
+                centroids: self.skm.output_centroids(output.centroids, exec),
+                cluster_sizes: output.sizes,
+                meso_centroids: self.skm.output_centroids(output.meso_centroids, exec),
+                meso_offsets: output.meso_offsets,
                 iteration_stats,
             }
         })
@@ -299,6 +338,168 @@ impl HierarchicalSuperKMeans {
         lambda: f32,
     ) -> (Vec<u32>, Vec<u32>) {
         self.skm.assign_soar(vectors, centroids, lambda)
+    }
+
+    /// Assign each vector to a fine centroid from `trained` using `mode`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vectors.d()` differs from this model, `trained` has invalid
+    /// routing metadata, or `mode` is [`AssignmentMode::Approximate`] with
+    /// `meso_probes == 0`.
+    pub fn assign_with_mode(
+        &self,
+        vectors: Matrix<'_>,
+        trained: &HierarchicalSuperKMeansResult,
+        mode: AssignmentMode,
+    ) -> Vec<u32> {
+        let d = self.skm.d();
+        self.skm.expect_d(vectors.d());
+        let n_fine = trained.n_clusters();
+        let n_meso = trained.n_meso();
+        let fine = Matrix::new(&trained.centroids, n_fine, d);
+        let meso = Matrix::new(&trained.meso_centroids, n_meso, d);
+        validate_routing_tree(meso, fine, &trained.meso_offsets);
+        self.skm.compute(|exec| {
+            let norms_x = squared_norms(vectors.as_slice(), vectors.n(), d, exec);
+            let norms_fine = squared_norms(fine.as_slice(), n_fine, d, exec);
+            match mode {
+                AssignmentMode::Exact => {
+                    let mut out = vec![0_u32; vectors.n()];
+                    let mut distances = vec![0.0_f32; vectors.n()];
+                    batch::find_nearest_neighbor(
+                        vectors.as_slice(),
+                        fine.as_slice(),
+                        vectors.n(),
+                        n_fine,
+                        d,
+                        &norms_x,
+                        &norms_fine,
+                        &mut out,
+                        &mut distances,
+                        &mut Vec::new(),
+                        exec,
+                    );
+                    out
+                }
+                AssignmentMode::Approximate { meso_probes } => {
+                    assert!(meso_probes > 0, "meso_probes must be positive");
+                    let norms_meso = squared_norms(meso.as_slice(), n_meso, d, exec);
+                    let mut out = vec![0_u32; vectors.n()];
+                    batch::find_nearest_neighbor_routed(
+                        vectors.as_slice(),
+                        meso.as_slice(),
+                        fine.as_slice(),
+                        &trained.meso_offsets,
+                        vectors.n(),
+                        n_meso,
+                        n_fine,
+                        d,
+                        &norms_x,
+                        &norms_meso,
+                        &norms_fine,
+                        meso_probes,
+                        &mut out,
+                        exec,
+                    );
+                    out
+                }
+            }
+        })
+    }
+
+    /// Assign each vector to a primary fine centroid and up to `replicas - 1`
+    /// distinct SOAR secondaries from `trained` using `mode`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vectors.d()` differs from this model, `replicas == 0`,
+    /// `trained` has invalid routing metadata, or `mode` is
+    /// [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    pub fn assign_soar_with_mode(
+        &self,
+        vectors: Matrix<'_>,
+        trained: &HierarchicalSuperKMeansResult,
+        mode: AssignmentMode,
+        lambda: f32,
+        replicas: usize,
+        candidates: usize,
+    ) -> (Vec<u32>, Vec<u32>) {
+        assert!(replicas > 0, "replicas must be positive");
+        let d = self.skm.d();
+        self.skm.expect_d(vectors.d());
+        let n_fine = trained.n_clusters();
+        let n_meso = trained.n_meso();
+        let fine = Matrix::new(&trained.centroids, n_fine, d);
+        let meso = Matrix::new(&trained.meso_centroids, n_meso, d);
+        validate_routing_tree(meso, fine, &trained.meso_offsets);
+        self.skm.compute(|exec| {
+            let norms_x = squared_norms(vectors.as_slice(), vectors.n(), d, exec);
+            let norms_fine = squared_norms(fine.as_slice(), n_fine, d, exec);
+            let mut primary = vec![0_u32; vectors.n()];
+            let mut secondary = vec![u32::MAX; vectors.n() * (replicas - 1)];
+            match mode {
+                AssignmentMode::Exact => {
+                    if replicas < 2 || n_fine < 2 {
+                        let mut distances = vec![0.0_f32; vectors.n()];
+                        batch::find_nearest_neighbor(
+                            vectors.as_slice(),
+                            fine.as_slice(),
+                            vectors.n(),
+                            n_fine,
+                            d,
+                            &norms_x,
+                            &norms_fine,
+                            &mut primary,
+                            &mut distances,
+                            &mut Vec::new(),
+                            exec,
+                        );
+                    } else {
+                        batch::find_soar_replica_assignments_shortlist(
+                            vectors.as_slice(),
+                            fine.as_slice(),
+                            vectors.n(),
+                            n_fine,
+                            d,
+                            &norms_x,
+                            &norms_fine,
+                            lambda,
+                            replicas,
+                            candidates,
+                            &mut primary,
+                            &mut secondary,
+                            exec,
+                        );
+                    }
+                }
+                AssignmentMode::Approximate { meso_probes } => {
+                    assert!(meso_probes > 0, "meso_probes must be positive");
+                    let norms_meso = squared_norms(meso.as_slice(), n_meso, d, exec);
+                    batch::find_soar_replica_assignments_routed(
+                        vectors.as_slice(),
+                        meso.as_slice(),
+                        fine.as_slice(),
+                        &trained.meso_offsets,
+                        vectors.n(),
+                        n_meso,
+                        n_fine,
+                        d,
+                        &norms_x,
+                        &norms_meso,
+                        &norms_fine,
+                        meso_probes,
+                        lambda,
+                        replicas,
+                        candidates,
+                        &mut primary,
+                        &mut secondary,
+                        exec,
+                    );
+                }
+            }
+            (primary, secondary)
+        })
     }
 
     /// Streaming meso step: cluster the `n` rows `data` scans into
@@ -375,9 +576,10 @@ impl HierarchicalSuperKMeans {
         };
         self.with_rows(block, |rows, scratch, exec| {
             let n = rows.len();
+            let meso_centroid = self.leaf_centroid(rows.data, n);
             let meso = Child {
                 range: 0..n,
-                centroid: self.leaf_centroid(rows.data, n),
+                centroid: meso_centroid.clone(),
                 depth: 0,
             };
 
@@ -400,6 +602,7 @@ impl HierarchicalSuperKMeans {
                 offsets.push(offsets.last().unwrap() + size as usize);
             }
             FineClusters {
+                meso_centroid: self.skm.output_centroids(meso_centroid, exec),
                 centroids: self.skm.output_centroids(centroids, exec),
                 offsets,
                 order: rows.ids.to_vec(),
@@ -408,27 +611,32 @@ impl HierarchicalSuperKMeans {
         })
     }
 
-    /// Meso split, then split each meso cluster down to leaves.
-    ///
-    /// Returns the fine centroids (rotated) and one size per cluster. Sizes sum
-    /// to the sample length. Fine clusters come out grouped by meso cluster,
-    /// and `rows` ends up in the same order.
     fn cluster(
         &self,
         rows: &mut Subset<'_>,
         scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
         exec: Exec,
-    ) -> (Vec<f32>, Vec<u32>) {
+    ) -> ClusterOutput {
         assert!(rows.len() > 0, "cluster requires a non-empty sample");
         let mut centroids = Vec::new();
         let mut sizes = Vec::new();
         let meso_children = self.split_meso(rows, scratch, stats, exec);
         stats.meso_clusters = meso_children.len();
+        let mut meso_centroids = Vec::with_capacity(meso_children.len() * self.skm.d());
+        let mut meso_offsets = Vec::with_capacity(meso_children.len() + 1);
+        meso_offsets.push(0);
         for meso in meso_children {
+            meso_centroids.extend_from_slice(&meso.centroid);
             self.split_to_leaves(rows, meso, scratch, stats, &mut centroids, &mut sizes, exec);
+            meso_offsets.push(sizes.len());
         }
-        (centroids, sizes)
+        ClusterOutput {
+            centroids,
+            sizes,
+            meso_centroids,
+            meso_offsets,
+        }
     }
 
     /// The \(\lceil\sqrt{K}\rceil\) meso split of every row in `rows`.
@@ -589,6 +797,245 @@ impl HierarchicalSuperKMeans {
             normalize_rows_l2_sequential(&mut centroid, 1, d);
         }
         centroid
+    }
+}
+
+fn validate_routing_tree(meso: Matrix<'_>, fine: Matrix<'_>, meso_offsets: &[usize]) {
+    assert_eq!(
+        meso.d(),
+        fine.d(),
+        "meso centroids dimensionality {} does not match fine centroids ({})",
+        meso.d(),
+        fine.d()
+    );
+    assert_eq!(
+        meso_offsets.len(),
+        meso.n() + 1,
+        "meso_offsets length {} must equal n_meso + 1 ({})",
+        meso_offsets.len(),
+        meso.n() + 1
+    );
+    assert_eq!(meso_offsets[0], 0, "meso_offsets must start at 0");
+    assert!(
+        meso_offsets.windows(2).all(|w| w[0] <= w[1]),
+        "meso_offsets must be non-decreasing"
+    );
+    assert_eq!(
+        *meso_offsets.last().unwrap(),
+        fine.n(),
+        "meso_offsets must end at fine_centroids.n() ({})",
+        fine.n()
+    );
+}
+
+/// Reusable assigner over a two-level meso-to-fine centroid hierarchy.
+///
+/// Precomputes meso and fine centroid norms once so any number of vector
+/// batches can be assigned with either [`AssignmentMode::Exact`] or
+/// [`AssignmentMode::Approximate`].
+///
+/// Like [`assign`](crate::assign) and [`SoarAssigner`](crate::SoarAssigner), it
+/// runs on the calling thread, or across the Rayon pool that thread is in.
+pub struct HierarchicalAssigner<'a> {
+    meso_centroids: Matrix<'a>,
+    fine_centroids: Matrix<'a>,
+    meso_offsets: &'a [usize],
+    meso_norms: Vec<f32>,
+    fine_norms: Vec<f32>,
+}
+
+impl<'a> HierarchicalAssigner<'a> {
+    /// Build an assigner from explicit meso centroids, fine centroids grouped
+    /// by meso cluster, and `n_meso + 1` offsets into `fine_centroids`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrices have different dimensionality or `meso_offsets`
+    /// is not a valid partition of `0..fine_centroids.n()`.
+    pub fn new(
+        meso_centroids: Matrix<'a>,
+        fine_centroids: Matrix<'a>,
+        meso_offsets: &'a [usize],
+    ) -> Self {
+        validate_routing_tree(meso_centroids, fine_centroids, meso_offsets);
+        let d = fine_centroids.d();
+        let exec = Exec::current();
+        let meso_norms = squared_norms(meso_centroids.as_slice(), meso_centroids.n(), d, exec);
+        let fine_norms = squared_norms(fine_centroids.as_slice(), fine_centroids.n(), d, exec);
+        Self {
+            meso_centroids,
+            fine_centroids,
+            meso_offsets,
+            meso_norms,
+            fine_norms,
+        }
+    }
+
+    /// Build an assigner directly from a [`HierarchicalSuperKMeansResult`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `result` has no fine centroids or invalid routing metadata.
+    pub fn from_result(result: &'a HierarchicalSuperKMeansResult) -> Self {
+        let n_fine = result.n_clusters();
+        assert!(n_fine > 0, "result must contain at least one fine centroid");
+        let d = result.centroids.len() / n_fine;
+        let n_meso = result.n_meso();
+        Self::new(
+            Matrix::new(&result.meso_centroids, n_meso, d),
+            Matrix::new(&result.centroids, n_fine, d),
+            &result.meso_offsets,
+        )
+    }
+
+    /// Assign each vector to a fine centroid according to `mode`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vectors.d()` differs from the centroids or `mode` is
+    /// [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    pub fn assign(&self, vectors: Matrix<'_>, mode: AssignmentMode) -> Vec<u32> {
+        let d = self.fine_centroids.d();
+        assert_eq!(
+            vectors.d(),
+            d,
+            "vectors dimensionality {} does not match the centroids ({d})",
+            vectors.d()
+        );
+        let exec = Exec::current();
+        let n_x = vectors.n();
+        let n_fine = self.fine_centroids.n();
+        let norms_x = squared_norms(vectors.as_slice(), n_x, d, exec);
+        let mut out = vec![0_u32; n_x];
+        match mode {
+            AssignmentMode::Exact => {
+                let mut distances = vec![0.0_f32; n_x];
+                batch::find_nearest_neighbor(
+                    vectors.as_slice(),
+                    self.fine_centroids.as_slice(),
+                    n_x,
+                    n_fine,
+                    d,
+                    &norms_x,
+                    &self.fine_norms,
+                    &mut out,
+                    &mut distances,
+                    &mut Vec::new(),
+                    exec,
+                );
+            }
+            AssignmentMode::Approximate { meso_probes } => {
+                assert!(meso_probes > 0, "meso_probes must be positive");
+                batch::find_nearest_neighbor_routed(
+                    vectors.as_slice(),
+                    self.meso_centroids.as_slice(),
+                    self.fine_centroids.as_slice(),
+                    self.meso_offsets,
+                    n_x,
+                    self.meso_centroids.n(),
+                    n_fine,
+                    d,
+                    &norms_x,
+                    &self.meso_norms,
+                    &self.fine_norms,
+                    meso_probes,
+                    &mut out,
+                    exec,
+                );
+            }
+        }
+        out
+    }
+
+    /// Assign each vector to a primary fine centroid and up to `replicas - 1`
+    /// distinct SOAR secondaries according to `mode`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vectors.d()` differs from the centroids, `replicas == 0`, or
+    /// `mode` is [`AssignmentMode::Approximate`] with `meso_probes == 0`.
+    pub fn assign_soar(
+        &self,
+        vectors: Matrix<'_>,
+        mode: AssignmentMode,
+        lambda: f32,
+        replicas: usize,
+        candidates: usize,
+    ) -> (Vec<u32>, Vec<u32>) {
+        assert!(replicas > 0, "replicas must be positive");
+        let d = self.fine_centroids.d();
+        assert_eq!(
+            vectors.d(),
+            d,
+            "vectors dimensionality {} does not match the centroids ({d})",
+            vectors.d()
+        );
+        let exec = Exec::current();
+        let n_x = vectors.n();
+        let n_fine = self.fine_centroids.n();
+        let norms_x = squared_norms(vectors.as_slice(), n_x, d, exec);
+        let mut primary = vec![0_u32; n_x];
+        let mut secondary = vec![u32::MAX; n_x * (replicas - 1)];
+        match mode {
+            AssignmentMode::Exact => {
+                if replicas < 2 || n_fine < 2 {
+                    let mut distances = vec![0.0_f32; n_x];
+                    batch::find_nearest_neighbor(
+                        vectors.as_slice(),
+                        self.fine_centroids.as_slice(),
+                        n_x,
+                        n_fine,
+                        d,
+                        &norms_x,
+                        &self.fine_norms,
+                        &mut primary,
+                        &mut distances,
+                        &mut Vec::new(),
+                        exec,
+                    );
+                } else {
+                    batch::find_soar_replica_assignments_shortlist(
+                        vectors.as_slice(),
+                        self.fine_centroids.as_slice(),
+                        n_x,
+                        n_fine,
+                        d,
+                        &norms_x,
+                        &self.fine_norms,
+                        lambda,
+                        replicas,
+                        candidates,
+                        &mut primary,
+                        &mut secondary,
+                        exec,
+                    );
+                }
+            }
+            AssignmentMode::Approximate { meso_probes } => {
+                assert!(meso_probes > 0, "meso_probes must be positive");
+                batch::find_soar_replica_assignments_routed(
+                    vectors.as_slice(),
+                    self.meso_centroids.as_slice(),
+                    self.fine_centroids.as_slice(),
+                    self.meso_offsets,
+                    n_x,
+                    self.meso_centroids.n(),
+                    n_fine,
+                    d,
+                    &norms_x,
+                    &self.meso_norms,
+                    &self.fine_norms,
+                    meso_probes,
+                    lambda,
+                    replicas,
+                    candidates,
+                    &mut primary,
+                    &mut secondary,
+                    exec,
+                );
+            }
+        }
+        (primary, secondary)
     }
 }
 
@@ -1271,12 +1718,13 @@ mod tests {
             ids: &mut ids,
         };
         let mut scratch = PartitionScratch::new(n, d);
-        let (centroids, sizes) = kmeans.cluster(
+        let output = kmeans.cluster(
             &mut rows,
             &mut scratch,
             &mut HierarchicalSuperKMeansIterationStats::default(),
             Exec::Sequential,
         );
+        let (centroids, sizes) = (output.centroids, output.sizes);
 
         let mut start = 0usize;
         let mut total = 0.0f64;
@@ -1313,12 +1761,13 @@ mod tests {
             ids: &mut ids,
         };
         let mut scratch = PartitionScratch::new(n, d);
-        let (_, sizes) = kmeans.cluster(
+        let output = kmeans.cluster(
             &mut rows,
             &mut scratch,
             &mut HierarchicalSuperKMeansIterationStats::default(),
             Exec::Sequential,
         );
+        let sizes = output.sizes;
 
         assert_eq!(sizes.iter().sum::<u32>() as usize, n);
         let mut seen = vec![false; n];
@@ -1344,5 +1793,60 @@ mod tests {
             HierarchicalSuperKMeans::with_config(d, cfg).train(&mut Matrix::new(&data, n, d));
         assert_eq!(trained.centroids.len(), trained.n_clusters() * d);
         assert!(trained.n_clusters() >= n.div_ceil(64));
+    }
+
+    #[test]
+    fn routing_tree_invariants_across_modes() {
+        let d = 16usize;
+        let data = make_blobs(1_200, d, 12, true, 1.0, 5.0, 7);
+        for angular in [false, true] {
+            let mut cfg = config(32);
+            cfg.base.angular = angular;
+            let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+            let trained = kmeans.train(&mut Matrix::new(&data, 1_200, d));
+            assert!(trained.n_meso() >= 2);
+            assert_eq!(trained.meso_centroids.len(), trained.n_meso() * d);
+            assert_eq!(trained.meso_offsets.len(), trained.n_meso() + 1);
+            assert_eq!(trained.meso_offsets[0], 0);
+            assert_eq!(*trained.meso_offsets.last().unwrap(), trained.n_clusters());
+            for m in 0..trained.n_meso() {
+                assert!(!trained.meso_fine_range(m).is_empty());
+                if angular {
+                    let row = &trained.meso_centroids[m * d..(m + 1) * d];
+                    let norm_sq: f32 = row.iter().map(|v| v * v).sum();
+                    assert!((norm_sq - 1.0).abs() < 1e-4, "meso {m} norm_sq={norm_sq}");
+                }
+            }
+        }
+
+        let single = HierarchicalSuperKMeans::with_config(d, config(64)).train(&mut Matrix::new(
+            &data[..64 * d],
+            64,
+            d,
+        ));
+        assert_eq!(single.n_meso(), 1);
+        assert_eq!(single.meso_offsets, vec![0, 1]);
+        assert_eq!(single.meso_centroids.len(), d);
+
+        let identical = vec![1.0_f32; 200 * d];
+        let collapsed = HierarchicalSuperKMeans::with_config(d, config(32))
+            .train(&mut Matrix::new(&identical, 200, d));
+        assert!(collapsed.n_meso() >= 2);
+        assert_eq!(collapsed.meso_centroids.len(), collapsed.n_meso() * d);
+        assert_eq!(
+            *collapsed.meso_offsets.last().unwrap(),
+            collapsed.n_clusters()
+        );
+
+        let mut angular_cfg = config(200);
+        angular_cfg.base.angular = true;
+        let angular_kmeans = HierarchicalSuperKMeans::with_config(2, angular_cfg);
+        let mut two_d = vec![0.0_f32; 100 * 2];
+        for i in 0..100 {
+            two_d[i * 2] = 3.0;
+            two_d[i * 2 + 1] = 4.0;
+        }
+        let fine = angular_kmeans.train_meso_cluster(&mut Matrix::new(&two_d, 100, 2));
+        assert_close(&fine.meso_centroid, &[0.6, 0.8]);
     }
 }

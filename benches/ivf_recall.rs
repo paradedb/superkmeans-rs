@@ -3,7 +3,7 @@
 //! function of how many lists a query probes.
 //!
 //! Usage:
-//!   cargo bench --bench ivf_recall -- [n] [queries] [train_fraction]
+//!   cargo bench --bench ivf_recall -- [n] [queries] [train_fraction] [meso_probes]
 //!
 //! Falls back to synthetic blobs if the Cohere dataset is missing.
 
@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 use superkmeans::distance::l2_squared;
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
-    TicToc, Vectors, make_blobs,
+    AssignmentMode, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism,
+    SuperKMeans, TicToc, Vectors, make_blobs,
 };
 
 const COHERE_N: usize = 10_000_000;
@@ -72,6 +72,10 @@ fn main() {
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let n_queries: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
     let train_fraction: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let assign_mode = match args.get(4).and_then(|s| s.parse::<usize>().ok()) {
+        Some(meso_probes) => AssignmentMode::Approximate { meso_probes },
+        None => AssignmentMode::Exact,
+    };
 
     let (all, d) = match load_cohere(n + n_queries) {
         Some(v) => {
@@ -130,11 +134,13 @@ fn main() {
     println!("built {n_lists} lists in {build_secs:.2}s");
 
     // Assign the full base set, which is what actually fills the posting lists.
+    timer.reset();
     timer.tic();
-    let assignments = kmeans.assign(Matrix::new(base, n, d), Matrix::new(centroids, n_lists, d));
+    let assignments = kmeans.assign_with_mode(Matrix::new(base, n, d), &trained, assign_mode);
     timer.toc();
     println!(
-        "assigned {n} vectors in {:.2}s",
+        "assigned {n} vectors ({assign_mode:?}, {} meso clusters) in {:.2}s",
+        trained.n_meso(),
         timer.milliseconds() / 1000.0
     );
 

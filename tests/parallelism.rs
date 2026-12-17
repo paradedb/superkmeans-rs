@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use common::every_model_operation;
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SoarAssigner,
-    SuperKMeans, SuperKMeansConfig, assign, assign_soar_replicas, make_blobs,
+    AssignmentMode, HierarchicalAssigner, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig,
+    Matrix, Parallelism, SoarAssigner, SuperKMeans, SuperKMeansConfig, assign,
+    assign_soar_replicas, make_blobs,
 };
 
 fn models(
@@ -87,11 +88,30 @@ fn model_less_functions_agree_inside_and_outside_a_pool() {
     let centroids = make_blobs(k, d, 60, true, 1.0, 10.0, 8);
     let vectors = Matrix::new(&data, n, d);
     let centroids = Matrix::new(&centroids, k, d);
+    let hier = HierarchicalSuperKMeans::with_config(
+        d,
+        HierarchicalSuperKMeansConfig {
+            target_leaf_size: 40,
+            ..Default::default()
+        },
+    );
+    let trained = hier.train(&mut Matrix::new(&data, n, d));
     let all = || {
+        let routed = HierarchicalAssigner::from_result(&trained);
         (
             assign(vectors, centroids),
             assign_soar_replicas(vectors, centroids, 2.0, 3),
             SoarAssigner::with_candidates(centroids, 2.0, 3, 16).assign(vectors),
+            routed.assign(vectors, AssignmentMode::Exact),
+            routed.assign(vectors, AssignmentMode::Approximate { meso_probes: 3 }),
+            routed.assign_soar(vectors, AssignmentMode::Exact, 2.0, 3, 16),
+            routed.assign_soar(
+                vectors,
+                AssignmentMode::Approximate { meso_probes: 3 },
+                2.0,
+                3,
+                16,
+            ),
             make_blobs(500, 16, 4, true, 1.0, 10.0, 9),
         )
     };
@@ -148,6 +168,7 @@ fn shared_pool_serves_multiple_models_concurrently() {
 fn configs_and_models_keep_their_traits() {
     fn config<T: Clone + std::fmt::Debug + Default + Send + Sync>() {}
     fn model<T: Send + Sync>() {}
+    config::<AssignmentMode>();
     config::<Parallelism>();
     config::<SuperKMeansConfig>();
     config::<HierarchicalSuperKMeansConfig>();

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::thread::ThreadId;
 
 use superkmeans::{
-    Dataset, FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, IterDataset,
-    Matrix, Parallelism, SuperKMeans, SuperKMeansConfig, make_blobs,
+    AssignmentMode, Dataset, FineClusters, HierarchicalAssigner, HierarchicalSuperKMeans,
+    HierarchicalSuperKMeansConfig, IterDataset, Matrix, Parallelism, SuperKMeans,
+    SuperKMeansConfig, make_blobs,
 };
 
 /// Mean squared distance from each row to the centroid it is assigned to.
@@ -144,6 +145,8 @@ fn hierarchical_trains_from_an_iterator() {
     assert!(meso.n_meso() >= 2);
 
     let mut centroids = Vec::new();
+    let mut meso_centroids = Vec::new();
+    let mut meso_offsets = vec![0usize];
     let mut assignments = vec![u32::MAX; n];
     let mut sizes = Vec::new();
     for m in 0..meso.n_meso() {
@@ -169,7 +172,9 @@ fn hierarchical_trains_from_an_iterator() {
                 assignments[row] = first + c as u32;
             }
         }
+        meso_centroids.extend_from_slice(&fine.meso_centroid);
         centroids.extend_from_slice(&fine.centroids);
+        meso_offsets.push(sizes.len());
     }
 
     assert!(
@@ -191,6 +196,28 @@ fn hierarchical_trains_from_an_iterator() {
         streamed_distortion <= reference_distortion * 1.1,
         "streamed distortion {streamed_distortion} vs in-memory {reference_distortion}"
     );
+
+    let assigner = HierarchicalAssigner::new(
+        Matrix::new(&meso_centroids, meso.n_meso(), d),
+        Matrix::new(&centroids, sizes.len(), d),
+        &meso_offsets,
+    );
+    let vectors = Matrix::new(&data, n, d);
+    let routed = assigner.assign(vectors, AssignmentMode::Approximate { meso_probes: 4 });
+    let routed_distortion = distortion(&data, d, &centroids, &routed);
+    assert!(
+        routed_distortion <= reference_distortion * 1.1,
+        "routed distortion {routed_distortion} vs reference {reference_distortion}"
+    );
+    let (soar_primary, soar_secondary) = assigner.assign_soar(
+        vectors,
+        AssignmentMode::Approximate { meso_probes: 4 },
+        2.0,
+        3,
+        16,
+    );
+    assert_eq!(soar_primary, routed);
+    assert_eq!(soar_secondary.len(), n * 2);
 }
 
 /// A scan wrapper that counts how many passes training makes over it.

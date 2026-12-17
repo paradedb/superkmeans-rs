@@ -7,8 +7,9 @@ use std::collections::HashSet;
 
 use superkmeans::batch::{find_nearest_neighbor, find_soar_assignments};
 use superkmeans::{
-    Exec, Matrix, SoarAssigner, SuperKMeans, SuperKMeansConfig, assign, assign_soar,
-    assign_soar_replicas, generate_random_vectors, make_blobs, squared_norms,
+    AssignmentMode, Exec, HierarchicalAssigner, HierarchicalSuperKMeans,
+    HierarchicalSuperKMeansConfig, Matrix, SoarAssigner, SuperKMeans, SuperKMeansConfig, assign,
+    assign_soar, assign_soar_replicas, generate_random_vectors, make_blobs, squared_norms,
 };
 
 /// Run `work` on the calling thread, or inside a Rayon pool of that many
@@ -1023,4 +1024,350 @@ fn soar_shortlist_secondaries_are_among_the_nearest_candidates() {
             );
         }
     }
+}
+
+fn mean_distortion(data: &[f32], centroids: &[f32], assignments: &[u32], d: usize) -> f64 {
+    let total: f64 = data
+        .chunks_exact(d)
+        .zip(assignments)
+        .map(|(x, &c)| {
+            let row = &centroids[c as usize * d..(c as usize + 1) * d];
+            x.iter()
+                .zip(row)
+                .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+                .sum::<f64>()
+        })
+        .sum();
+    total / assignments.len() as f64
+}
+
+fn probed_fine_candidates(
+    point: &[f32],
+    meso_centroids: &[f32],
+    meso_offsets: &[usize],
+    n_meso: usize,
+    d: usize,
+    meso_probes: usize,
+) -> Vec<u32> {
+    let mut meso_ranked: Vec<(f64, usize)> = (0..n_meso)
+        .map(|m| {
+            let row = &meso_centroids[m * d..(m + 1) * d];
+            let dist: f64 = point
+                .iter()
+                .zip(row)
+                .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+                .sum();
+            (dist, m)
+        })
+        .collect();
+    meso_ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut fine_ids = Vec::new();
+    for &(_, m) in meso_ranked.iter().take(meso_probes.min(n_meso)) {
+        for c in meso_offsets[m]..meso_offsets[m + 1] {
+            fine_ids.push(c as u32);
+        }
+    }
+    fine_ids
+}
+
+#[test]
+fn hierarchical_assigner_exact_and_full_probe_match_flat() {
+    let (n, d) = (4_000usize, 32usize);
+    let data = make_blobs(n, d, 40, true, 1.0, 10.0, 7);
+    let cfg = HierarchicalSuperKMeansConfig {
+        target_leaf_size: 40,
+        ..Default::default()
+    };
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+    let trained = kmeans.train(&mut Matrix::new(&data, n, d));
+    let n_fine = trained.n_clusters();
+    let n_meso = trained.n_meso();
+    assert!(n_meso >= 4);
+
+    let vectors = Matrix::new(&data, n, d);
+    let fine = Matrix::new(&trained.centroids, n_fine, d);
+    let assigner = HierarchicalAssigner::from_result(&trained);
+
+    let flat_top1 = assign(vectors, fine);
+    assert_eq!(assigner.assign(vectors, AssignmentMode::Exact), flat_top1);
+    assert_eq!(
+        assigner.assign(
+            vectors,
+            AssignmentMode::Approximate {
+                meso_probes: n_meso,
+            },
+        ),
+        flat_top1
+    );
+    assert_eq!(
+        kmeans.assign_with_mode(vectors, &trained, AssignmentMode::Exact),
+        flat_top1
+    );
+    assert_eq!(
+        kmeans.assign_with_mode(
+            vectors,
+            &trained,
+            AssignmentMode::Approximate {
+                meso_probes: n_meso + 5,
+            },
+        ),
+        flat_top1
+    );
+
+    let flat_soar = SoarAssigner::with_candidates(fine, 2.0, 3, 16).assign(vectors);
+    assert_eq!(
+        assigner.assign_soar(vectors, AssignmentMode::Exact, 2.0, 3, 16),
+        flat_soar
+    );
+    assert_eq!(
+        assigner.assign_soar(
+            vectors,
+            AssignmentMode::Approximate {
+                meso_probes: n_meso,
+            },
+            2.0,
+            3,
+            16,
+        ),
+        flat_soar
+    );
+    assert_eq!(
+        kmeans.assign_soar_with_mode(vectors, &trained, AssignmentMode::Exact, 2.0, 3, 16),
+        flat_soar
+    );
+}
+
+#[test]
+fn hierarchical_assigner_multi_probe_improves_quality_and_matches_soar_primary() {
+    let (n, d) = (6_000usize, 32usize);
+    let data = make_blobs(n, d, 50, true, 1.0, 8.0, 19);
+    let cfg = HierarchicalSuperKMeansConfig {
+        target_leaf_size: 40,
+        ..Default::default()
+    };
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+    let trained = kmeans.train(&mut Matrix::new(&data, n, d));
+    let n_meso = trained.n_meso();
+    assert!(n_meso >= 8);
+
+    let assigner = HierarchicalAssigner::from_result(&trained);
+    let vectors = Matrix::new(&data, n, d);
+    let exact = assigner.assign(vectors, AssignmentMode::Exact);
+    let exact_dist = mean_distortion(&data, &trained.centroids, &exact, d);
+
+    let mut prev_dist = f64::MAX;
+    let mut prev_match = 0usize;
+    for probes in [1usize, 2, 4, 8, n_meso] {
+        let mode = AssignmentMode::Approximate {
+            meso_probes: probes,
+        };
+        let got = assigner.assign(vectors, mode);
+        let dist = mean_distortion(&data, &trained.centroids, &got, d);
+        let matches = got.iter().zip(&exact).filter(|(a, b)| a == b).count();
+        assert!(
+            dist <= prev_dist * (1.0 + 1e-6),
+            "probes={probes}: distortion {dist} exceeded previous {prev_dist}"
+        );
+        assert!(
+            matches >= prev_match,
+            "probes={probes}: exact matches {matches} dropped below {prev_match}"
+        );
+        prev_dist = dist;
+        prev_match = matches;
+
+        let (soar_primary, _) = assigner.assign_soar(vectors, mode, 2.0, 3, 16);
+        assert_eq!(soar_primary, got, "probes={probes}: bulk primary mismatch");
+
+        for tiny_n in [1usize, 5] {
+            let tiny = Matrix::new(&data[..tiny_n * d], tiny_n, d);
+            let tiny_top1 = assigner.assign(tiny, mode);
+            let (tiny_primary, _) = assigner.assign_soar(tiny, mode, 2.0, 3, 16);
+            assert_eq!(tiny_primary, tiny_top1, "probes={probes}, tiny_n={tiny_n}");
+        }
+    }
+    assert!((prev_dist - exact_dist).abs() < 1e-6);
+}
+
+#[test]
+fn hierarchical_assigner_soar_is_optimal_within_probed_mesos() {
+    let (n, d) = (1_200usize, 16usize);
+    let data = make_blobs(n, d, 24, true, 1.0, 6.0, 31);
+    let cfg = HierarchicalSuperKMeansConfig {
+        target_leaf_size: 25,
+        ..Default::default()
+    };
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+    let trained = kmeans.train(&mut Matrix::new(&data, n, d));
+    let n_meso = trained.n_meso();
+    assert!(n_meso >= 4);
+
+    let assigner = HierarchicalAssigner::from_result(&trained);
+    for (sample_n, probes, replicas, candidates) in [
+        (n, 2usize, 3usize, 8usize),
+        (n, 3usize, 4usize, 2usize),
+        (3usize, 2usize, 3usize, 8usize),
+    ] {
+        let vectors = Matrix::new(&data[..sample_n * d], sample_n, d);
+        let mode = AssignmentMode::Approximate {
+            meso_probes: probes,
+        };
+        let (primary, secondary) = assigner.assign_soar(vectors, mode, 2.0, replicas, candidates);
+        let slots = replicas - 1;
+        for row in 0..sample_n {
+            let point = &data[row * d..(row + 1) * d];
+            let allowed = probed_fine_candidates(
+                point,
+                &trained.meso_centroids,
+                &trained.meso_offsets,
+                n_meso,
+                d,
+                probes,
+            );
+            let mut ranked: Vec<(f64, u32)> = allowed
+                .iter()
+                .map(|&c| {
+                    let row_c = &trained.centroids[c as usize * d..][..d];
+                    let dist: f64 = point
+                        .iter()
+                        .zip(row_c)
+                        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+                        .sum();
+                    (dist, c)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+            let got_primary = primary[row];
+            let primary_dist = ranked
+                .iter()
+                .find(|&&(_, c)| c == got_primary)
+                .expect("primary must come from probed meso clusters")
+                .0;
+            assert!(
+                primary_dist <= ranked[0].0 * (1.0 + 1e-4) + 1e-5,
+                "row {row}: primary {got_primary} at {primary_dist}, best {} at {}",
+                ranked[0].1,
+                ranked[0].0
+            );
+
+            let non_primary: Vec<(f64, u32)> = ranked
+                .into_iter()
+                .filter(|&(_, c)| c != got_primary)
+                .collect();
+            let shortlist = &non_primary[..candidates.min(non_primary.len())];
+            let boundary = shortlist.last().map_or(f64::MAX, |&(dist, _)| dist);
+            let mut chosen = vec![got_primary];
+            for slot in 0..slots {
+                let actual = secondary[row * slots + slot];
+                if slot >= shortlist.len() {
+                    assert_eq!(actual, u32::MAX, "row {row} slot {slot}");
+                    continue;
+                }
+                assert!(!chosen.contains(&actual), "row {row} slot {slot}");
+                let dist = non_primary
+                    .iter()
+                    .find(|&&(_, c)| c == actual)
+                    .expect("secondary must come from probed meso clusters")
+                    .0;
+                assert!(
+                    dist <= boundary * (1.0 + 1e-4) + 1e-5,
+                    "row {row} slot {slot}: secondary past shortlist boundary"
+                );
+                let cost = |c: u32| soar_cost_f64(point, &trained.centroids, d, &chosen, c, 2.0);
+                let best = shortlist
+                    .iter()
+                    .map(|&(_, c)| c)
+                    .filter(|c| !chosen.contains(c))
+                    .map(cost)
+                    .fold(f64::MAX, f64::min);
+                assert!(
+                    cost(actual) <= best * (1.0 + 1e-4) + 1e-5,
+                    "row {row} slot {slot}: secondary cost {} vs best {best}",
+                    cost(actual)
+                );
+                chosen.push(actual);
+            }
+        }
+    }
+}
+
+#[test]
+fn hierarchical_assigner_edge_cases() {
+    let d = 4usize;
+    let meso = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0];
+    let fine = vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 11.0, 0.0, 0.0, 0.0];
+    let offsets = vec![0, 1, 3];
+    let assigner =
+        HierarchicalAssigner::new(Matrix::new(&meso, 2, d), Matrix::new(&fine, 3, d), &offsets);
+
+    let empty = Matrix::new(&[], 0, d);
+    assert!(
+        assigner
+            .assign(empty, AssignmentMode::Approximate { meso_probes: 1 })
+            .is_empty()
+    );
+    assert_eq!(
+        assigner.assign_soar(
+            empty,
+            AssignmentMode::Approximate { meso_probes: 1 },
+            2.0,
+            3,
+            4
+        ),
+        (vec![], vec![])
+    );
+
+    let near_meso0 = vec![0.1, 0.0, 0.0, 0.0];
+    let (p, s) = assigner.assign_soar(
+        Matrix::new(&near_meso0, 1, d),
+        AssignmentMode::Approximate { meso_probes: 1 },
+        2.0,
+        3,
+        4,
+    );
+    assert_eq!(p, vec![0]);
+    assert_eq!(s, vec![u32::MAX, u32::MAX]);
+
+    let (p_zero_cand, s_zero_cand) = assigner.assign_soar(
+        Matrix::new(&near_meso0, 1, d),
+        AssignmentMode::Approximate { meso_probes: 2 },
+        2.0,
+        2,
+        0,
+    );
+    assert_eq!(p_zero_cand, vec![0]);
+    assert_eq!(s_zero_cand, vec![u32::MAX]);
+
+    let (p_one_rep, s_one_rep) = assigner.assign_soar(
+        Matrix::new(&near_meso0, 1, d),
+        AssignmentMode::Approximate { meso_probes: 1 },
+        2.0,
+        1,
+        4,
+    );
+    assert_eq!(p_one_rep, vec![0]);
+    assert!(s_one_rep.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "meso_probes must be positive")]
+fn hierarchical_assigner_rejects_zero_probes() {
+    let meso = vec![0.0_f32; 4];
+    let fine = vec![0.0_f32; 4];
+    let offsets = vec![0, 1];
+    let assigner =
+        HierarchicalAssigner::new(Matrix::new(&meso, 1, 4), Matrix::new(&fine, 1, 4), &offsets);
+    let _ = assigner.assign(
+        Matrix::new(&[0.0; 4], 1, 4),
+        AssignmentMode::Approximate { meso_probes: 0 },
+    );
+}
+
+#[test]
+#[should_panic(expected = "meso_offsets must end at fine_centroids.n()")]
+fn hierarchical_assigner_rejects_bad_offsets() {
+    let meso = vec![0.0_f32; 4];
+    let fine = vec![0.0_f32; 8];
+    let offsets = vec![0, 1];
+    let _ = HierarchicalAssigner::new(Matrix::new(&meso, 1, 4), Matrix::new(&fine, 2, 4), &offsets);
 }

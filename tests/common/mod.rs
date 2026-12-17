@@ -11,8 +11,8 @@ use std::convert::Infallible;
 use std::rc::Rc;
 
 use superkmeans::{
-    Dataset, HierarchicalSuperKMeans, Matrix, PruningStats, SuperKMeans, SuperKMeansIterationStats,
-    Vectors,
+    AssignmentMode, Dataset, HierarchicalSuperKMeans, Matrix, PruningStats, SuperKMeans,
+    SuperKMeansIterationStats, Vectors,
 };
 
 /// A streamed [`Dataset`] that is explicitly `!Send`, proving that every
@@ -104,8 +104,19 @@ pub fn every_model_operation(
         out.passes(&run.iteration_stats.local_runs);
         out.indices
             .push(hier.assign(matrix(), Matrix::new(&run.centroids, run.n_clusters(), d)));
+        for mode in [
+            AssignmentMode::Exact,
+            AssignmentMode::Approximate { meso_probes: 3 },
+        ] {
+            out.indices
+                .push(hier.assign_with_mode(matrix(), &run, mode));
+            let (p, s) = hier.assign_soar_with_mode(matrix(), &run, mode, 2.0, 3, 16);
+            out.indices.extend([p, s]);
+        }
         out.centroids.push(run.centroids);
-        out.indices.push(run.cluster_sizes);
+        out.centroids.push(run.meso_centroids);
+        out.indices
+            .extend([run.cluster_sizes, as_u32(&run.meso_offsets)]);
     }
     let meso = hier.train_meso(&mut stream(), n).unwrap();
     out.passes(&meso.stats);
