@@ -237,6 +237,27 @@ fn meso_step_makes_one_pass_per_iteration_plus_one() {
     assert!(seen.iter().all(|&s| s), "partition dropped rows");
 }
 
+/// A dataset that reads rows by themselves saves the pass that picks the starting
+/// centroids, and starts from the same ones.
+#[test]
+fn starting_rows_read_by_themselves_change_nothing() {
+    let (n, d) = (8_000usize, 16usize);
+    let data = make_blobs(n, d, 10, true, 1.0, 10.0, 5);
+    let kmeans = HierarchicalSuperKMeans::with_config(d, leaf_config(50));
+    let mut scan = Counting {
+        data: Matrix::new(&data, n, d),
+        passes: 0,
+    };
+    let scanned = kmeans.train_meso(&mut scan, n).unwrap();
+    let picked = kmeans.train_meso(&mut Matrix::new(&data, n, d), n).unwrap();
+    assert_eq!(picked.offsets, scanned.offsets);
+    assert_eq!(picked.rows, scanned.rows);
+    let sse = |meso: &superkmeans::MesoPartition| -> Vec<f64> {
+        meso.stats.iter().map(|pass| pass.sse).collect()
+    };
+    assert_eq!(sse(&picked), sse(&scanned));
+}
+
 #[test]
 fn a_sample_that_fits_one_leaf_needs_no_meso_pass() {
     let (n, d) = (64usize, 8usize);

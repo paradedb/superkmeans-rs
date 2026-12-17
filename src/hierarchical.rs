@@ -317,8 +317,9 @@ impl HierarchicalSuperKMeans {
     /// \(\lceil\sqrt{K}\rceil\) meso clusters without holding them in memory,
     /// and group their scan positions by meso cluster.
     ///
-    /// Takes one pass to pick the starting centroids and one per meso
-    /// iteration ([`HierarchicalSuperKMeansConfig::iters_meso`]); none when
+    /// Takes one pass per meso iteration
+    /// ([`HierarchicalSuperKMeansConfig::iters_meso`]), and one before them to
+    /// pick the starting centroids when [`Dataset::read_rows`] cannot; none when
     /// all `n` rows fit in one leaf. Feed each meso cluster's rows to
     /// [`Self::train_meso_cluster`] to finish the clustering.
     ///
@@ -354,7 +355,7 @@ impl HierarchicalSuperKMeans {
         let rotate = self.skm.rotates() && self.skm.can_prune(k_meso);
         let run = self
             .skm
-            .train_stream(data, k_meso, self.iters_meso, rotate)?;
+            .train_stream(data, Some(n), k_meso, self.iters_meso, rotate)?;
         assert_eq!(run.n, n, "dataset yielded {} rows, expected {n}", run.n);
 
         let (mut offsets, rows) = group_by_assignment(&run.assignments, k_meso);

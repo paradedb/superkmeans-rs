@@ -504,7 +504,7 @@ impl SuperKMeans {
         assert!(n_clusters > 0, "n_clusters must be positive");
         let run = match data.contiguous() {
             Some(block) => self.compute(|exec| self.train_block(block, n_clusters, exec)),
-            None => self.train_stream(data, n_clusters, self.config.iters, self.rotates())?,
+            None => self.train_stream(data, None, n_clusters, self.config.iters, self.rotates())?,
         };
         Ok(self.compute(|exec| {
             let rotated_centroids = self
@@ -588,20 +588,57 @@ impl SuperKMeans {
     }
 
     /// Lloyd over a scan, one pass of `data` per iteration, seeded with a
-    /// reservoir sample. `rotate` moves each batch into the pruning domain.
+    /// reservoir sample. `rows` is how many the scan yields, when the caller
+    /// knows. `rotate` moves each batch into the pruning domain.
     pub(crate) fn train_stream<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
+        rows: Option<usize>,
         k: usize,
         iters: u32,
         rotate: bool,
     ) -> Result<Run<'_>, D::Error> {
-        let (n, sample) = self.reservoir_sample(data, k)?;
+        let (n, sample) = self.starting_rows(data, rows, k)?;
         expect_enough_rows(n, k);
         let seeds = self.compute(|exec| self.to_pruning_domain(&sample, k, rotate, exec));
         let mut run = Run::new(self, k, n, iters, seeds);
         run.fit_stream(data, rotate)?;
         Ok(run)
+    }
+
+    /// The number of rows `data` scans, and the `k` of them a run starts from.
+    ///
+    /// When the number is known, which rows they are follows from the seed, and
+    /// a dataset that can read them by themselves saves the pass.
+    fn starting_rows<D: Dataset + ?Sized>(
+        &self,
+        data: &mut D,
+        rows: Option<usize>,
+        k: usize,
+    ) -> Result<(usize, Vec<f32>), D::Error> {
+        if let Some(n) = rows
+            && n >= k
+        {
+            let mut sample = vec![0.0_f32; k * self.d];
+            if data.read_rows(&self.reservoir_positions(n, k), &mut sample)? {
+                return Ok((n, sample));
+            }
+        }
+        self.reservoir_sample(data, k)
+    }
+
+    /// The scan positions of the rows [`Self::reservoir_sample`] ends up with on
+    /// a scan of `n` rows, at least `k`.
+    fn reservoir_positions(&self, n: usize, k: usize) -> Vec<u32> {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.config.seed);
+        let mut positions: Vec<u32> = (0..k as u32).collect();
+        for row in k..n {
+            let slot = rng.gen_range(0..=row);
+            if slot < k {
+                positions[slot] = row as u32;
+            }
+        }
+        positions
     }
 
     /// One pass: count the rows and reservoir-sample `k` of them

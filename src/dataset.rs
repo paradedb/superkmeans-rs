@@ -23,10 +23,10 @@ impl Contiguous<'_> {
 
 /// A sequential scan of row-major [`Matrix`] batches that can be replayed.
 ///
-/// Streaming training walks the data once to pick the starting centroids and
-/// once per Lloyd iteration, so every call to [`Dataset::for_each_batch`] must
-/// yield the **same vectors in the same order**. Rows are identified by their
-/// 0-based position in that order.
+/// Streaming training walks the data once per Lloyd iteration, and once before
+/// to pick the starting centroids unless it can read those rows by themselves, so
+/// every call to [`Dataset::for_each_batch`] must yield the **same vectors in the
+/// same order**. Rows are identified by their 0-based position in that order.
 ///
 /// Each batch is `n × d` (`n` may be 1). Training packs small batches into
 /// GEMM-sized work batches, so yielding one vector at a time is correct but
@@ -44,6 +44,22 @@ pub trait Dataset {
     /// return themselves.
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
         None
+    }
+
+    /// Copy the vectors at the scan positions `rows` into `out`, one after the
+    /// other, and return `true`. A source that can only scan returns `false`, and
+    /// its starting centroids take a pass of their own.
+    ///
+    /// The default copies them out of the [`Self::contiguous`] block.
+    fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> Result<bool, Self::Error> {
+        let Some(block) = self.contiguous() else {
+            return Ok(false);
+        };
+        let matrix = block.as_matrix();
+        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(matrix.d())) {
+            out.copy_from_slice(matrix.row(row as usize));
+        }
+        Ok(true)
     }
 }
 
