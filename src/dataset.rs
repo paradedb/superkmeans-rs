@@ -39,7 +39,12 @@ pub trait Dataset {
     type Error;
 
     /// Call `f` once per batch, in order. Stops at the first error.
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Self::Error>;
+    ///
+    /// `f` runs the k-means step over the batch where the model computes. It may
+    /// be called from another thread, so a source can read its next batch
+    /// meanwhile.
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send))
+    -> Result<(), Self::Error>;
 
     /// The whole sample when it is one contiguous block.
     ///
@@ -87,7 +92,7 @@ where
 {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         for matrix in self.iter.clone() {
             if !matrix.is_empty() {
                 f(matrix);
@@ -100,7 +105,7 @@ where
 impl Dataset for Matrix<'_> {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         if !self.is_empty() {
             f(*self);
         }
@@ -115,7 +120,7 @@ impl Dataset for Matrix<'_> {
 impl Dataset for Vectors {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         if !self.as_matrix().is_empty() {
             f(self.as_matrix());
         }
@@ -130,7 +135,7 @@ impl Dataset for Vectors {
 impl Dataset for MatrixMut<'_> {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         if !self.as_matrix().is_empty() {
             f(self.as_matrix());
         }
@@ -156,7 +161,7 @@ pub(crate) fn visit_work_batches<D, F>(
 ) -> Result<(), D::Error>
 where
     D: Dataset + ?Sized,
-    F: FnMut(Matrix<'_>),
+    F: FnMut(Matrix<'_>) + Send,
 {
     assert!(d > 0, "dimensionality must be positive");
     assert!(batch_rows > 0, "batch_rows must be positive");
@@ -228,10 +233,10 @@ mod tests {
         let mut whole = Matrix::new(&data, 10, d);
         let mut seen = Vec::new();
         visit_work_batches(&mut whole, d, 4, &mut buf, |m| {
-            seen.push((m.n(), m.as_slice().as_ptr()));
+            seen.push((m.n(), m.as_slice().as_ptr().addr()));
         })
         .unwrap();
-        assert_eq!(seen, vec![(10, data.as_ptr())]);
+        assert_eq!(seen, vec![(10, data.as_ptr().addr())]);
     }
 
     /// Matrices too small to stand by themselves are packed with whatever comes
@@ -280,7 +285,7 @@ mod tests {
             type Error = &'static str;
             fn for_each_batch(
                 &mut self,
-                f: &mut dyn FnMut(Matrix<'_>),
+                f: &mut (dyn FnMut(Matrix<'_>) + Send),
             ) -> Result<(), &'static str> {
                 f(Matrix::vector(&[1.0, 2.0]));
                 Err("disk on fire")
