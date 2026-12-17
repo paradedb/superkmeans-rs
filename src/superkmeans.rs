@@ -210,9 +210,6 @@ pub(crate) struct Run<'a> {
     /// 0-based index of the pass in progress, or of the last one run.
     iteration: u32,
     pub(crate) stats: Vec<SuperKMeansIterationStats>,
-
-    /// SGEMM output scratch, grown once and reused across passes.
-    gemm_buf: Vec<f32>,
 }
 
 /// Assign row-major vectors to their nearest centroids without constructing a trainer.
@@ -245,7 +242,6 @@ fn nearest_centroids(vectors: Matrix<'_>, centroids: Matrix<'_>, exec: Exec) -> 
     let mut result_distances = vec![0.0_f32; n_vectors];
     let vector_norms = squared_norms(vectors.as_slice(), n_vectors, d, exec);
     let centroid_norms = squared_norms(centroids.as_slice(), n_centroids, d, exec);
-    let mut buf = Vec::new();
     batch::find_nearest_neighbor(
         vectors.as_slice(),
         centroids.as_slice(),
@@ -256,7 +252,6 @@ fn nearest_centroids(vectors: Matrix<'_>, centroids: Matrix<'_>, exec: Exec) -> 
         &centroid_norms,
         &mut result_assignments,
         &mut result_distances,
-        &mut buf,
         exec,
     );
     result_assignments
@@ -839,7 +834,6 @@ impl SuperKMeans {
                 &self.pruner,
                 partial_d,
                 &mut vec![0_usize; n_vectors],
-                &mut Vec::new(),
                 exec,
             );
 
@@ -906,7 +900,6 @@ impl<'a> Run<'a> {
             partial_d: skm.initial_partial_d(),
             iteration: 0,
             stats: Vec::new(),
-            gemm_buf: Vec::new(),
         }
     }
 
@@ -986,7 +979,6 @@ impl<'a> Run<'a> {
                 &self.centroid_norms,
                 &mut self.assignments,
                 &mut scratch.distances,
-                &mut self.gemm_buf,
                 exec,
             );
         } else {
@@ -1014,7 +1006,6 @@ impl<'a> Run<'a> {
                 &skm.pruner,
                 self.partial_d as usize,
                 &mut scratch.not_pruned_counts,
-                &mut self.gemm_buf,
                 exec,
             );
         }
@@ -1091,7 +1082,6 @@ impl<'a> Run<'a> {
             let prev_centroids = &self.prev_centroids;
             let centroid_norms = &self.centroid_norms;
             let assignments = &mut self.assignments;
-            let gemm_buf = &mut self.gemm_buf;
             let sums = &mut self.horizontal_centroids;
             let cluster_sizes = &mut self.cluster_sizes;
             let StreamScratch {
@@ -1130,7 +1120,6 @@ impl<'a> Run<'a> {
                             centroid_norms,
                             knn,
                             distances,
-                            gemm_buf,
                             exec,
                         );
                     } else {
@@ -1152,7 +1141,6 @@ impl<'a> Run<'a> {
                             pruner,
                             partial_d,
                             not_pruned_counts,
-                            gemm_buf,
                             exec,
                         );
                         not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
