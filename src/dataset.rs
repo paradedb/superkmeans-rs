@@ -108,11 +108,11 @@ impl Dataset for Vectors {
     }
 }
 
-/// Walk `data`, coalescing small matrices and splitting large ones so each
-/// call to `f` sees about `batch_rows` vectors (the GEMM / rayon width).
+/// Walk `data`, packing small matrices together so that each call to `f` but the
+/// last sees at least `batch_rows` vectors (the GEMM / rayon width).
 ///
-/// Large batches are split without copying; smaller ones are packed into
-/// `buf`.
+/// A batch that long by itself is handed on as it is; smaller ones are copied
+/// into `buf`.
 pub(crate) fn visit_work_batches<D, F>(
     data: &mut D,
     d: usize,
@@ -139,26 +139,24 @@ where
             return;
         }
 
-        if buf.is_empty() && matrix.n() >= batch_rows {
-            for chunk in matrix.chunks(batch_rows) {
-                if chunk.n() == batch_rows {
-                    f(chunk);
-                } else {
-                    buf.extend_from_slice(chunk.as_slice());
-                }
-            }
-            return;
+        // Fill up what is held before a batch that stands by itself.
+        let missing = match buf.is_empty() && matrix.n() >= batch_rows {
+            true => 0,
+            false => (batch_rows - buf.len() / d).min(matrix.n()),
+        };
+        let (packed, rest) = matrix.as_slice().split_at(missing * d);
+        if buf.is_empty() && !packed.is_empty() {
+            buf.reserve(batch_rows * d);
         }
-
-        for row in matrix.rows() {
-            if buf.is_empty() {
-                buf.reserve(batch_rows * d);
-            }
-            buf.extend_from_slice(row);
-            if buf.len() == batch_rows * d {
-                f(Matrix::new(buf, batch_rows, d));
-                buf.clear();
-            }
+        buf.extend_from_slice(packed);
+        if buf.len() == batch_rows * d {
+            f(Matrix::new(buf, batch_rows, d));
+            buf.clear();
+        }
+        if rest.len() >= batch_rows * d {
+            f(Matrix::new(rest, rest.len() / d, d));
+        } else {
+            buf.extend_from_slice(rest);
         }
     })?;
 
@@ -175,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packs_unit_matrices_and_splits_large_ones() {
+    fn packs_unit_matrices_and_passes_large_ones() {
         let data: Vec<f32> = (0..20).map(|i| i as f32).collect();
         let d = 2;
         let matrices: Vec<Matrix<'_>> = data.chunks(d).map(Matrix::vector).collect();
@@ -192,25 +190,25 @@ mod tests {
         assert_eq!(seen[3].0, 1);
         assert_eq!(seen[3].1, vec![18.0, 19.0]);
 
-        // A single large matrix is split without changing values.
+        // A single large matrix is handed on where it is.
         let mut whole = Matrix::new(&data, 10, d);
-        let mut sizes = Vec::new();
+        let mut seen = Vec::new();
         visit_work_batches(&mut whole, d, 4, &mut buf, |m| {
-            sizes.push(m.n());
+            seen.push((m.n(), m.as_slice().as_ptr()));
         })
         .unwrap();
-        assert_eq!(sizes, vec![4, 4, 2]);
+        assert_eq!(seen, vec![(10, data.as_ptr())]);
     }
 
-    /// A short tail of a large matrix is packed together with whatever comes
-    /// next rather than handed on as its own tiny batch.
+    /// Matrices too small to stand by themselves are packed with whatever comes
+    /// next rather than handed on as tiny batches.
     #[test]
-    fn short_tails_are_packed_with_the_next_matrix() {
+    fn short_matrices_are_packed_with_the_next() {
         let data: Vec<f32> = (0..14).map(|i| i as f32).collect();
         let d = 2;
-        let (first, second) = data.split_at(5 * d);
+        let (first, second) = data.split_at(3 * d);
         let mut dataset =
-            IterDataset::new([Matrix::new(first, 5, d), Matrix::new(second, 2, d)].into_iter());
+            IterDataset::new([Matrix::new(first, 3, d), Matrix::new(second, 4, d)].into_iter());
 
         let mut buf = Vec::new();
         let mut seen = Vec::new();

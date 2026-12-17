@@ -10,6 +10,7 @@ use crate::common::{MINI_BATCH_SIZE, X_BATCH_SIZE, Y_BATCH_SIZE};
 use crate::distance::{dot, l2_squared};
 use crate::parallelism::Exec;
 use crate::pdxearch::top1_partial_search;
+use crate::utils::squared_norms_partial_sequential;
 
 /// Compute `out[i * ldc + j] = dot(x[i, :effective_d], y[j, :effective_d])`; `ldc` is the
 /// row stride of `out`, at least `batch_n_y`.
@@ -570,6 +571,7 @@ pub fn find_nearest_neighbor(
     out_distances: &mut [f32],
     exec: Exec,
 ) {
+    let (y, norms_y) = (&y[..n_y * d], &norms_y[..n_y]);
     exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
         .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
         .enumerate()
@@ -577,40 +579,74 @@ pub fn find_nearest_neighbor(
             let first = mb * MINI_BATCH_SIZE;
             let x = &x[first * d..(first + knn.len()) * d];
             let norms_x = &norms_x[first..first + knn.len()];
-            distances.fill(f32::MAX);
-            knn.fill(0);
-            for (batch, (y, norms_y)) in centroid_batches(y, norms_y, n_y, d).enumerate() {
-                let rows = row_products(x, y, d, d, products).zip(norms_x);
-                for ((row, &norm_x), (best_idx, best_d)) in
-                    rows.zip(knn.iter_mut().zip(distances.iter_mut()))
-                {
-                    let mut min_v = f32::MAX;
-                    let mut min_c = 0;
-                    for (c, (product, &norm_y)) in row.iter().zip(norms_y).enumerate() {
-                        let v = -2.0 * product + norm_x + norm_y;
-                        if v < min_v {
-                            min_v = v;
-                            min_c = c;
-                        }
-                    }
-                    if min_v < *best_d {
-                        *best_d = min_v.max(0.0);
-                        *best_idx = (batch * Y_BATCH_SIZE + min_c) as u32;
-                    }
-                }
-            }
+            nearest_of_rows(x, y, d, norms_x, norms_y, knn, distances, products);
         });
 }
 
-/// The first `n_y` centroids and their norms, [`Y_BATCH_SIZE`] at a time.
+/// [`find_nearest_neighbor`] for rows seen once, whose norms each task takes as
+/// it gets to them.
+pub(crate) fn find_nearest_neighbor_of_new_rows(
+    x: &[f32],
+    y: &[f32],
+    d: usize,
+    norms_y: &[f32],
+    out_knn: &mut [u32],
+    out_distances: &mut [f32],
+    exec: Exec,
+) {
+    exec.chunks_mut(out_knn, MINI_BATCH_SIZE)
+        .zip_chunks_mut(out_distances, MINI_BATCH_SIZE)
+        .enumerate()
+        .for_each_init(Vec::new, |products, (mb, (knn, distances))| {
+            let first = mb * MINI_BATCH_SIZE;
+            let x = &x[first * d..(first + knn.len()) * d];
+            let norms_x = squared_norms_partial_sequential(x, knn.len(), d, d);
+            nearest_of_rows(x, y, d, &norms_x, norms_y, knn, distances, products);
+        });
+}
+
+/// The nearest of the centroids `y` to each row of `x`, on the calling thread.
+fn nearest_of_rows(
+    x: &[f32],
+    y: &[f32],
+    d: usize,
+    norms_x: &[f32],
+    norms_y: &[f32],
+    knn: &mut [u32],
+    distances: &mut [f32],
+    products: &mut Vec<f32>,
+) {
+    distances.fill(f32::MAX);
+    knn.fill(0);
+    for (batch, (y, norms_y)) in centroid_batches(y, norms_y, d).enumerate() {
+        let rows = row_products(x, y, d, d, products).zip(norms_x);
+        for ((row, &norm_x), (best_idx, best_d)) in
+            rows.zip(knn.iter_mut().zip(distances.iter_mut()))
+        {
+            let mut min_v = f32::MAX;
+            let mut min_c = 0;
+            for (c, (product, &norm_y)) in row.iter().zip(norms_y).enumerate() {
+                let v = -2.0 * product + norm_x + norm_y;
+                if v < min_v {
+                    min_v = v;
+                    min_c = c;
+                }
+            }
+            if min_v < *best_d {
+                *best_d = min_v.max(0.0);
+                *best_idx = (batch * Y_BATCH_SIZE + min_c) as u32;
+            }
+        }
+    }
+}
+
+/// The centroids `y` and their norms, [`Y_BATCH_SIZE`] at a time.
 fn centroid_batches<'a>(
     y: &'a [f32],
     norms_y: &'a [f32],
-    n_y: usize,
     d: usize,
 ) -> impl Iterator<Item = (&'a [f32], &'a [f32])> {
-    let norms = norms_y[..n_y].chunks(Y_BATCH_SIZE);
-    y[..n_y * d].chunks(Y_BATCH_SIZE * d).zip(norms)
+    y.chunks(Y_BATCH_SIZE * d).zip(norms_y.chunks(Y_BATCH_SIZE))
 }
 
 /// The dot products of every row of `x` with every row of `y` over their leading
@@ -760,6 +796,7 @@ pub fn find_nearest_neighbor_with_pruning(
     out_not_pruned_counts: &mut [usize],
     exec: Exec,
 ) {
+    let (y, norms_y_partial) = (&y[..n_y * d], &norms_y_partial[..n_y]);
     exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
         .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
         .zip_chunks_mut(&mut out_not_pruned_counts[..n_x], MINI_BATCH_SIZE)
@@ -775,7 +812,7 @@ pub fn find_nearest_neighbor_with_pruning(
                 for ((row, &centroid), distance) in rows.zip(&*knn).zip(distances.iter_mut()) {
                     *distance = l2_squared(&y[centroid as usize * d..][..d], row);
                 }
-                let batches = centroid_batches(y, norms_y_partial, n_y, d);
+                let batches = centroid_batches(y, norms_y_partial, d);
                 for (batch, (batch_y, norms_y)) in batches.enumerate() {
                     let products = row_products(x, batch_y, d, partial_d, products);
                     for (r, row) in products.enumerate() {

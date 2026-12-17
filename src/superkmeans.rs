@@ -1074,7 +1074,7 @@ impl<'a> Run<'a> {
         });
 
         let mut offset = 0usize;
-        let mut sse = 0.0_f64;
+        let mut sse = GroupedSum::default();
         let mut not_pruned = 0.0_f64;
         {
             let pruner = &skm.pruner;
@@ -1091,64 +1091,68 @@ impl<'a> Run<'a> {
                 not_pruned_counts,
             } = scratch;
 
-            dataset::visit_work_batches(data, d, X_BATCH_SIZE, coalesce, |batch| {
-                skm.compute(|exec| {
-                    let n = batch.n();
-                    assert!(
-                        offset + n <= n_samples,
-                        "dataset yielded more rows than on its first pass ({n_samples})"
+            let mut assign_and_add = |batch: Matrix<'_>, exec: Exec| {
+                let n = batch.n();
+                assert!(
+                    offset + n <= n_samples,
+                    "dataset yielded more rows than on its first pass ({n_samples})"
+                );
+                let x: &[f32] = if rotate {
+                    rotated.resize(n * d, 0.0);
+                    pruner.rotate(batch.as_slice(), rotated, n, exec);
+                    &rotated[..]
+                } else {
+                    batch.as_slice()
+                };
+                let knn = &mut assignments[offset..offset + n];
+                distances.resize(n, 0.0);
+
+                if gemm_only {
+                    let centroids = &prev_centroids[..n_clusters * d];
+                    batch::find_nearest_neighbor_of_new_rows(
+                        x,
+                        centroids,
+                        d,
+                        centroid_norms,
+                        knn,
+                        distances,
+                        exec,
                     );
-                    let x: &[f32] = if rotate {
-                        rotated.resize(n * d, 0.0);
-                        pruner.rotate(batch.as_slice(), rotated, n, exec);
-                        &rotated[..]
-                    } else {
-                        batch.as_slice()
-                    };
-                    let knn = &mut assignments[offset..offset + n];
-                    distances.resize(n, 0.0);
+                } else {
+                    let norms = squared_norms_partial(x, n, d, partial_d, exec);
+                    not_pruned_counts.clear();
+                    not_pruned_counts.resize(n, 0);
+                    batch::find_nearest_neighbor_with_pruning(
+                        x,
+                        prev_centroids,
+                        n,
+                        n_clusters,
+                        d,
+                        vertical_d,
+                        horizontal_d,
+                        &norms,
+                        centroid_norms,
+                        knn,
+                        distances,
+                        pruner,
+                        partial_d,
+                        not_pruned_counts,
+                        exec,
+                    );
+                    not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
+                }
 
-                    if gemm_only {
-                        let norms = squared_norms(x, n, d, exec);
-                        batch::find_nearest_neighbor(
-                            x,
-                            prev_centroids,
-                            n,
-                            n_clusters,
-                            d,
-                            &norms,
-                            centroid_norms,
-                            knn,
-                            distances,
-                            exec,
-                        );
-                    } else {
-                        let norms = squared_norms_partial(x, n, d, partial_d, exec);
-                        not_pruned_counts.clear();
-                        not_pruned_counts.resize(n, 0);
-                        batch::find_nearest_neighbor_with_pruning(
-                            x,
-                            prev_centroids,
-                            n,
-                            n_clusters,
-                            d,
-                            vertical_d,
-                            horizontal_d,
-                            &norms,
-                            centroid_norms,
-                            knn,
-                            distances,
-                            pruner,
-                            partial_d,
-                            not_pruned_counts,
-                            exec,
-                        );
-                        not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
+                sse.add(distances);
+                accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
+                offset += n;
+            };
+            dataset::visit_work_batches(data, d, X_BATCH_SIZE, coalesce, |batch| {
+                // A rotated batch is a copy, so a long one is rotated in parts.
+                let rows = if rotate { X_BATCH_SIZE } else { batch.n() };
+                skm.compute(|exec| {
+                    for part in batch.chunks(rows) {
+                        assign_and_add(part, exec);
                     }
-
-                    sse += distances.iter().map(|&dist| dist as f64).sum::<f64>();
-                    accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
-                    offset += n;
                 });
             })?;
         }
@@ -1178,7 +1182,7 @@ impl<'a> Run<'a> {
             );
             (revived, shift)
         });
-        self.push_iteration_stats(sse, shift, empty_revived, small_revived, pruning);
+        self.push_iteration_stats(sse.total(), shift, empty_revived, small_revived, pruning);
         Ok(())
     }
 
@@ -1416,6 +1420,35 @@ struct RowScratch {
     norms: Vec<f32>,
     distances: Vec<f32>,
     not_pruned_counts: Vec<usize>,
+}
+
+/// The sum of a pass's distances, taken [`X_BATCH_SIZE`] at a time from the
+/// start of the scan, so that it does not depend on how the scan is batched.
+#[derive(Default)]
+struct GroupedSum {
+    groups: f64,
+    /// The sum of the distances since the last full group, and how many.
+    group: f64,
+    len: usize,
+}
+
+impl GroupedSum {
+    fn add(&mut self, mut distances: &[f32]) {
+        while !distances.is_empty() {
+            let (head, tail) = distances.split_at(distances.len().min(X_BATCH_SIZE - self.len));
+            self.group = head.iter().fold(self.group, |sum, &dist| sum + dist as f64);
+            self.len += head.len();
+            if self.len == X_BATCH_SIZE {
+                self.groups += std::mem::take(&mut self.group);
+                self.len = 0;
+            }
+            distances = tail;
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.groups + self.group
+    }
 }
 
 /// Buffers reused across the work batches of every streaming pass; each is
