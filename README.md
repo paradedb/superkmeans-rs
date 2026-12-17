@@ -20,7 +20,7 @@ Add the crate to your `Cargo.toml` (requires Rust 1.89 or later):
 
 ```toml
 [dependencies]
-superkmeans-rs = "0.4"
+superkmeans-rs = "0.5"
 ```
 
 The crate is published as `superkmeans-rs` and imported as `superkmeans`.
@@ -46,8 +46,48 @@ A [`Matrix`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.Matrix.htm
 [`Vectors`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.Vectors.html) trains in memory.
 Any other dataset is scanned once per pass.
 [`HierarchicalSuperKMeans`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html)
-splits clusters until they fit within the target leaf size and also supports streaming the
-initial partition. See the API docs and [examples](examples) for these workflows.
+splits clusters until they fit within the target leaf size, supports streaming the
+initial partition, and retains its meso-to-fine routing hierarchy for approximate
+assignment. See the API docs and [examples](examples) for these workflows.
+
+## Approximate hierarchical assignment
+
+[`HierarchicalSuperKMeans::train`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html#method.train)
+returns both the fine centroids and the meso routing hierarchy
+(`meso_centroids` and `meso_offsets`). Pass an
+[`AssignmentMode`](https://docs.rs/superkmeans-rs/latest/superkmeans/enum.AssignmentMode.html)
+to [`HierarchicalAssigner`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalAssigner.html)
+(or [`HierarchicalSuperKMeans::assign_with_mode`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html#method.assign_with_mode) /
+[`assign_soar_with_mode`](https://docs.rs/superkmeans-rs/latest/superkmeans/struct.HierarchicalSuperKMeans.html#method.assign_soar_with_mode))
+to choose between exhaustive search (`AssignmentMode::Exact`, default) and
+two-stage meso-to-fine routing (`AssignmentMode::Approximate { meso_probe_fraction }`),
+which computes distances against all meso centroids, orders them, and probes the
+nearest `ceil(n_meso * meso_probe_fraction)` meso clusters' fine centroids:
+
+```rust
+use superkmeans::{
+    AssignmentMode, HierarchicalAssigner, HierarchicalSuperKMeans, Matrix, make_blobs,
+};
+
+let (n, d) = (10_000, 128);
+let data = make_blobs(n, d, 100, true, 1.0, 10.0, 42);
+let matrix = Matrix::new(&data, n, d);
+
+let kmeans = HierarchicalSuperKMeans::new(d);
+let trained = kmeans.train(&mut Matrix::new(&data, n, d));
+
+let assigner = HierarchicalAssigner::from_result(&trained);
+let exact = assigner.assign(matrix, AssignmentMode::Exact);
+let approx = assigner.assign(matrix, AssignmentMode::approximate());
+assert_eq!(exact.len(), n);
+assert_eq!(approx.len(), n);
+```
+
+`AssignmentMode::approximate()` probes 25% of the meso clusters by default
+(`DEFAULT_MESO_PROBE_FRACTION = 0.25`). When `meso_probe_fraction == 1.0`,
+approximate mode delegates directly to the exact search path. Both modes support
+nearest-centroid assignment and SOAR replica assignment, and produce identical
+results in sequential and parallel execution.
 
 ## Parallelism
 
@@ -95,9 +135,10 @@ concurrent callers of the models that hold it share its threads. A streamed
 Rayon the crate is built against, re-exported so that the pool you build has
 the type `Parallelism::Pool` takes.
 
-The functions that take no model (`assign`, `assign_soar`, `SoarAssigner`,
-`make_blobs`) follow the thread that calls them. They run on that thread, or
-across the Rayon pool it belongs to when called inside `pool.install(..)`.
+The functions and assigners that take no model (`assign`, `assign_soar`,
+`SoarAssigner`, `HierarchicalAssigner`, `make_blobs`) follow the thread that
+calls them. They run on that thread, or across the Rayon pool it belongs to when
+called inside `pool.install(..)`.
 
 ## BLAS backends
 
@@ -112,7 +153,7 @@ these mutually exclusive Cargo features:
 For example, on macOS:
 
 ```toml
-superkmeans-rs = { version = "0.4", features = ["accelerate"] }
+superkmeans-rs = { version = "0.5", features = ["accelerate"] }
 ```
 
 The crate does its own batching on every backend: it splits the large matrix

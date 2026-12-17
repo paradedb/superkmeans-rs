@@ -312,6 +312,17 @@ fn rank_key(distance: f32, centroid: u32) -> u64 {
     (u64::from(ordered) << 32) | u64::from(centroid)
 }
 
+#[inline]
+fn unrank_dist(key: u64) -> f32 {
+    let ordered = (key >> 32) as u32;
+    let bits = if ordered >> 31 == 1 {
+        ordered & !(1 << 31)
+    } else {
+        !ordered
+    };
+    f32::from_bits(bits)
+}
+
 /// A shortlisted centroid: its index, its running SOAR cost and its pass-1 product with the row.
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -390,11 +401,30 @@ impl ShortlistScratch {
         d: usize,
         lambda: f32,
     ) {
+        self.choose_with(
+            slots,
+            primary,
+            primary_dot,
+            norm_x,
+            norms_y,
+            lambda,
+            |a, b| dot(&y[a * d..][..d], &y[b * d..][..d]),
+        );
+    }
+
+    fn choose_with(
+        &mut self,
+        slots: &mut [u32],
+        primary: usize,
+        primary_dot: f32,
+        norm_x: f32,
+        norms_y: &[f32],
+        lambda: f32,
+        mut centroid_dot: impl FnMut(usize, usize) -> f32,
+    ) {
         let short = &mut self.short;
         let (mut previous, mut dot_previous) = (primary, primary_dot);
         for slot in slots {
-            // With `n = ‖x − y_p‖` and `r̂ = (x − y_p) / n` (zero when `n` is zero or not finite):
-            // `⟨x, r̂⟩ = (‖x‖² − ⟨x, y_p⟩) / n` and `⟨r̂, y_c⟩ = (⟨x, y_c⟩ − ⟨y_p, y_c⟩) / n`.
             let squared = norm_x - 2.0 * dot_previous + norms_y[previous];
             let n1 = squared.max(0.0).sqrt();
             let inv = if n1 > 0.0 && n1.is_finite() {
@@ -403,11 +433,10 @@ impl ShortlistScratch {
                 0.0
             };
             let along = (norm_x - dot_previous) * inv;
-            let y_previous = &y[previous * d..][..d];
             let mut best = f32::MAX;
             let mut pick = None;
             for (s, candidate) in short.iter_mut().enumerate() {
-                let g = dot(y_previous, &y[candidate.centroid as usize * d..][..d]);
+                let g = centroid_dot(previous, candidate.centroid as usize);
                 let gap = along - (candidate.dot - g) * inv;
                 candidate.cost += lambda * gap * gap;
                 if candidate.cost < best {
@@ -849,4 +878,941 @@ pub fn find_nearest_neighbor_with_pruning(
         }
         i += batch_n_x;
     }
+}
+
+const SMALL_BUCKET_THRESHOLD: usize = 8;
+const ROUTED_TILE_ROWS: usize = 2048;
+const ROUTED_MAX_CHUNK: usize = 1024;
+
+fn push_top_key(heap: &mut BinaryHeap<u64>, cap: usize, key: u64) {
+    if heap.len() < cap {
+        heap.push(key);
+    } else if let Some(mut top) = heap.peek_mut()
+        && key < *top
+    {
+        *top = key;
+    }
+}
+
+#[inline]
+fn sift_down_max(keys: &mut [u64], dots: &mut [f32], mut idx: usize) {
+    let len = keys.len();
+    let key = keys[idx];
+    let dot_val = dots[idx];
+    loop {
+        let left = 2 * idx + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < len && keys[right] > keys[left] {
+            right
+        } else {
+            left
+        };
+        if keys[largest] <= key {
+            break;
+        }
+        keys[idx] = keys[largest];
+        dots[idx] = dots[largest];
+        idx = largest;
+    }
+    keys[idx] = key;
+    dots[idx] = dot_val;
+}
+
+#[inline]
+fn heapify_max(keys: &mut [u64], dots: &mut [f32]) {
+    let len = keys.len();
+    if len <= 1 {
+        return;
+    }
+    for i in (0..len / 2).rev() {
+        sift_down_max(keys, dots, i);
+    }
+}
+
+struct MesoBucketScratch {
+    counts: Vec<usize>,
+    offsets: Vec<usize>,
+    cursor: Vec<usize>,
+    bucket_rows: Vec<u32>,
+}
+
+impl MesoBucketScratch {
+    fn new(n_meso: usize, max_entries: usize) -> Self {
+        Self {
+            counts: vec![0; n_meso],
+            offsets: vec![0; n_meso + 1],
+            cursor: vec![0; n_meso],
+            bucket_rows: vec![0; max_entries],
+        }
+    }
+
+    fn fill(&mut self, probed: &[u32], t: usize, p: usize, n_meso: usize) {
+        let total = t * p;
+        self.counts.fill(0);
+        for &m in &probed[..total] {
+            self.counts[m as usize] += 1;
+        }
+        self.offsets[0] = 0;
+        for m in 0..n_meso {
+            self.offsets[m + 1] = self.offsets[m] + self.counts[m];
+        }
+        self.cursor.copy_from_slice(&self.offsets[..n_meso]);
+        if self.bucket_rows.len() < total {
+            self.bucket_rows.resize(total, 0);
+        }
+        for r in 0..t {
+            let base = r * p;
+            for slot in 0..p {
+                let m = probed[base + slot] as usize;
+                let pos = self.cursor[m];
+                self.cursor[m] += 1;
+                self.bucket_rows[pos] = r as u32;
+            }
+        }
+    }
+}
+
+struct GramCache {
+    keys: Vec<u64>,
+    vals: Vec<f32>,
+    mask: usize,
+}
+
+impl GramCache {
+    fn new(n_x: usize, n_y: usize, candidates: usize) -> Self {
+        if candidates == 0 {
+            return Self {
+                keys: Vec::new(),
+                vals: Vec::new(),
+                mask: 0,
+            };
+        }
+        let target = n_y.min(n_x).saturating_mul(candidates);
+        let cap = target.next_power_of_two().clamp(1024, 1 << 18);
+        Self {
+            keys: vec![u64::MAX; cap],
+            vals: vec![0.0; cap],
+            mask: cap - 1,
+        }
+    }
+
+    #[inline]
+    fn dot_centroids(&mut self, a: usize, b: usize, y: &[f32], d: usize) -> f32 {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let key = ((lo as u64) << 32) | (hi as u64);
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = ((h ^ (h >> 32)) as usize) & self.mask;
+        if self.keys[slot] == key {
+            return self.vals[slot];
+        }
+        let val = dot(&y[lo * d..][..d], &y[hi * d..][..d]);
+        self.keys[slot] = key;
+        self.vals[slot] = val;
+        val
+    }
+}
+
+struct RoutedNearestScratch {
+    meso_buf: Vec<f32>,
+    probed: Vec<u32>,
+    buckets: MesoBucketScratch,
+    x_gather: Vec<f32>,
+    gemm_buf: Vec<f32>,
+    best_keys: Vec<u64>,
+    best_dists: Vec<f32>,
+}
+
+impl RoutedNearestScratch {
+    fn new(tile_rows: usize, p: usize, n_meso: usize) -> Self {
+        Self {
+            meso_buf: Vec::new(),
+            probed: vec![0; tile_rows * p],
+            buckets: MesoBucketScratch::new(n_meso, tile_rows * p),
+            x_gather: Vec::new(),
+            gemm_buf: Vec::new(),
+            best_keys: vec![u64::MAX; tile_rows],
+            best_dists: vec![f32::INFINITY; tile_rows],
+        }
+    }
+}
+
+struct RoutedSoarScratch {
+    meso_buf: Vec<f32>,
+    probed: Vec<u32>,
+    buckets: MesoBucketScratch,
+    x_gather: Vec<f32>,
+    gemm_buf: Vec<f32>,
+    heap_keys: Vec<u64>,
+    heap_dots: Vec<f32>,
+    heap_lens: Vec<usize>,
+    row_top_dist: Vec<f32>,
+    shortlist: ShortlistScratch,
+    gram_cache: GramCache,
+}
+
+impl RoutedSoarScratch {
+    fn new(
+        tile_rows: usize,
+        p: usize,
+        n_meso: usize,
+        n_x: usize,
+        n_fine: usize,
+        candidates: usize,
+        keep_cap: usize,
+    ) -> Self {
+        Self {
+            meso_buf: Vec::new(),
+            probed: vec![0; tile_rows * p],
+            buckets: MesoBucketScratch::new(n_meso, tile_rows * p),
+            x_gather: Vec::new(),
+            gemm_buf: Vec::new(),
+            heap_keys: vec![0; tile_rows * keep_cap],
+            heap_dots: vec![0.0; tile_rows * keep_cap],
+            heap_lens: vec![0; tile_rows],
+            row_top_dist: vec![f32::INFINITY; tile_rows],
+            shortlist: ShortlistScratch::new(0, candidates.min(n_fine)),
+            gram_cache: GramCache::new(n_x, n_fine, candidates),
+        }
+    }
+}
+
+fn select_top_meso_tile(
+    x_tile: &[f32],
+    meso: &[f32],
+    t: usize,
+    n_meso: usize,
+    d: usize,
+    norms_x_tile: &[f32],
+    norms_meso: &[f32],
+    p: usize,
+    probed: &mut [u32],
+    meso_buf: &mut Vec<f32>,
+    exec: Exec,
+) {
+    if t < SMALL_BUCKET_THRESHOLD {
+        exec.chunks_mut(probed, p).enumerate().for_each_init(
+            || BinaryHeap::<u64>::with_capacity(p),
+            |heap, (r, probed_row)| {
+                let xr = &x_tile[r * d..(r + 1) * d];
+                let norm_x = norms_x_tile[r];
+                if p == 1 {
+                    let mut best_key = u64::MAX;
+                    for m in 0..n_meso {
+                        let d_val =
+                            -2.0 * dot(xr, &meso[m * d..(m + 1) * d]) + norm_x + norms_meso[m];
+                        let key = rank_key(d_val, m as u32);
+                        if key < best_key {
+                            best_key = key;
+                        }
+                    }
+                    probed_row[0] = best_key as u32;
+                } else {
+                    heap.clear();
+                    for m in 0..n_meso {
+                        let d_val =
+                            -2.0 * dot(xr, &meso[m * d..(m + 1) * d]) + norm_x + norms_meso[m];
+                        push_top_key(heap, p, rank_key(d_val, m as u32));
+                    }
+                    for (dst, key) in probed_row.iter_mut().zip(heap.drain()) {
+                        *dst = key as u32;
+                    }
+                    probed_row.sort_unstable();
+                }
+            },
+        );
+        return;
+    }
+
+    let y_step = Y_BATCH_SIZE.min(n_meso);
+    let required = t * y_step;
+    if meso_buf.len() < required {
+        meso_buf.resize(required, 0.0);
+    }
+
+    if p == 1 {
+        let mut best_keys = vec![u64::MAX; t];
+        let mut j = 0;
+        while j < n_meso {
+            let cols = Y_BATCH_SIZE.min(n_meso - j);
+            blas_dot_products(
+                x_tile,
+                &meso[j * d..(j + cols) * d],
+                t,
+                cols,
+                d,
+                d,
+                &mut meso_buf[..t * cols],
+                cols,
+                exec,
+            );
+            exec.chunks_mut(&mut meso_buf[..t * cols], cols)
+                .zip_iter_mut(&mut best_keys)
+                .enumerate()
+                .for_each(|(r, (row, best_key))| {
+                    let norm_x = norms_x_tile[r];
+                    let mut local_best = *best_key;
+                    for (c, &dot_val) in row.iter().enumerate() {
+                        let dist = -2.0 * dot_val + norm_x + norms_meso[j + c];
+                        let key = rank_key(dist, (j + c) as u32);
+                        if key < local_best {
+                            local_best = key;
+                        }
+                    }
+                    *best_key = local_best;
+                });
+            j += cols;
+        }
+        for (dst, &key) in probed.iter_mut().zip(&best_keys) {
+            *dst = key as u32;
+        }
+        return;
+    }
+
+    if n_meso <= Y_BATCH_SIZE {
+        blas_dot_products(
+            x_tile,
+            meso,
+            t,
+            n_meso,
+            d,
+            d,
+            &mut meso_buf[..t * n_meso],
+            n_meso,
+            exec,
+        );
+        exec.chunks_mut(&mut meso_buf[..t * n_meso], n_meso)
+            .zip_chunks_mut(probed, p)
+            .enumerate()
+            .for_each_init(
+                || BinaryHeap::<u64>::with_capacity(p),
+                |heap, (r, (row, probed_row))| {
+                    let norm_x = norms_x_tile[r];
+                    heap.clear();
+                    for (m, &dot_val) in row.iter().enumerate() {
+                        let dist = -2.0 * dot_val + norm_x + norms_meso[m];
+                        push_top_key(heap, p, rank_key(dist, m as u32));
+                    }
+                    for (dst, key) in probed_row.iter_mut().zip(heap.drain()) {
+                        *dst = key as u32;
+                    }
+                    probed_row.sort_unstable();
+                },
+            );
+        return;
+    }
+
+    let mut top_keys = vec![0_u64; t * p];
+    let mut top_lens = vec![0_usize; t];
+    let mut j = 0;
+    while j < n_meso {
+        let cols = Y_BATCH_SIZE.min(n_meso - j);
+        let is_last = j + cols == n_meso;
+        blas_dot_products(
+            x_tile,
+            &meso[j * d..(j + cols) * d],
+            t,
+            cols,
+            d,
+            d,
+            &mut meso_buf[..t * cols],
+            cols,
+            exec,
+        );
+        exec.chunks_mut(&mut meso_buf[..t * cols], cols)
+            .zip_chunks_mut(&mut top_keys, p)
+            .zip_iter_mut(&mut top_lens)
+            .zip_chunks_mut(probed, p)
+            .enumerate()
+            .for_each_init(
+                || BinaryHeap::<u64>::with_capacity(p),
+                |heap, (r, (((row, keys_slot), len_slot), probed_row))| {
+                    let norm_x = norms_x_tile[r];
+                    heap.clear();
+                    for &k in &keys_slot[..*len_slot] {
+                        heap.push(k);
+                    }
+                    for (c, &dot_val) in row.iter().enumerate() {
+                        let dist = -2.0 * dot_val + norm_x + norms_meso[j + c];
+                        push_top_key(heap, p, rank_key(dist, (j + c) as u32));
+                    }
+                    if is_last {
+                        for (dst, key) in probed_row.iter_mut().zip(heap.drain()) {
+                            *dst = key as u32;
+                        }
+                        probed_row.sort_unstable();
+                    } else {
+                        let mut count = 0;
+                        for key in heap.drain() {
+                            keys_slot[count] = key;
+                            count += 1;
+                        }
+                        *len_slot = count;
+                    }
+                },
+            );
+        j += cols;
+    }
+}
+
+fn gather_rows(x_tile: &[f32], rows: &[u32], d: usize, out: &mut Vec<f32>) {
+    let needed = rows.len() * d;
+    if out.len() < needed {
+        out.resize(needed, 0.0);
+    }
+    for (dst_r, &src_r) in rows.iter().enumerate() {
+        let src = src_r as usize * d;
+        out[dst_r * d..(dst_r + 1) * d].copy_from_slice(&x_tile[src..src + d]);
+    }
+}
+
+fn soar_routed_tile_rows(n_x: usize, keep_cap: usize) -> usize {
+    let bytes_per_row = keep_cap.saturating_mul(12).max(1);
+    (SOAR_TILE_BYTES / bytes_per_row)
+        .clamp(1, ROUTED_TILE_ROWS)
+        .min(n_x.max(1))
+}
+
+/// Two-stage meso-to-fine top-1 nearest-centroid search over the `meso_probes`
+/// nearest meso clusters.
+pub fn find_nearest_neighbor_routed(
+    x: &[f32],
+    meso: &[f32],
+    fine: &[f32],
+    meso_offsets: &[usize],
+    n_x: usize,
+    n_meso: usize,
+    n_fine: usize,
+    d: usize,
+    norms_x: &[f32],
+    norms_meso: &[f32],
+    norms_fine: &[f32],
+    meso_probes: usize,
+    out_knn: &mut [u32],
+    exec: Exec,
+) {
+    assert!(meso_probes > 0, "meso_probes must be positive");
+    assert!(out_knn.len() >= n_x);
+    debug_assert_eq!(meso_offsets.len(), n_meso + 1);
+    for v in out_knn.iter_mut().take(n_x) {
+        *v = 0;
+    }
+    if n_x == 0 || n_meso == 0 || n_fine == 0 {
+        return;
+    }
+    if meso_probes >= n_meso {
+        let mut distances = vec![0.0_f32; n_x];
+        let mut buf = Vec::new();
+        find_nearest_neighbor(
+            x,
+            fine,
+            n_x,
+            n_fine,
+            d,
+            norms_x,
+            norms_fine,
+            out_knn,
+            &mut distances,
+            &mut buf,
+            exec,
+        );
+        return;
+    }
+
+    let p = meso_probes;
+    let tile_rows = ROUTED_TILE_ROWS.min(n_x);
+
+    exec.chunks_mut(&mut out_knn[..n_x], tile_rows)
+        .enumerate()
+        .for_each_init(
+            || RoutedNearestScratch::new(tile_rows, p, n_meso),
+            |scratch, (tile_idx, out_tile)| {
+                let i = tile_idx * tile_rows;
+                let t = out_tile.len();
+                let x_tile = &x[i * d..(i + t) * d];
+                let norms_x_tile = &norms_x[i..i + t];
+
+                select_top_meso_tile(
+                    x_tile,
+                    meso,
+                    t,
+                    n_meso,
+                    d,
+                    norms_x_tile,
+                    norms_meso,
+                    p,
+                    &mut scratch.probed[..t * p],
+                    &mut scratch.meso_buf,
+                    Exec::Sequential,
+                );
+
+                if t * p < n_meso * SMALL_BUCKET_THRESHOLD {
+                    let probed_slice = &scratch.probed[..t * p];
+                    for (r, dst) in out_tile.iter_mut().enumerate() {
+                        let xr = &x_tile[r * d..(r + 1) * d];
+                        let norm_x = norms_x_tile[r];
+                        let mut best_key = u64::MAX;
+                        let mut best_dist = f32::INFINITY;
+                        for &m in &probed_slice[r * p..(r + 1) * p] {
+                            let m = m as usize;
+                            for c in meso_offsets[m]..meso_offsets[m + 1] {
+                                let dist = -2.0 * dot(xr, &fine[c * d..(c + 1) * d])
+                                    + norm_x
+                                    + norms_fine[c];
+                                if dist > best_dist {
+                                    continue;
+                                }
+                                let key = rank_key(dist, c as u32);
+                                if key < best_key {
+                                    best_key = key;
+                                    best_dist = dist;
+                                }
+                            }
+                        }
+                        if best_key != u64::MAX {
+                            *dst = best_key as u32;
+                        }
+                    }
+                    return;
+                }
+
+                scratch.buckets.fill(&scratch.probed[..t * p], t, p, n_meso);
+                scratch.best_keys[..t].fill(u64::MAX);
+                scratch.best_dists[..t].fill(f32::INFINITY);
+
+                for m in 0..n_meso {
+                    let fine_start = meso_offsets[m];
+                    let fine_end = meso_offsets[m + 1];
+                    let fine_m = fine_end - fine_start;
+                    if fine_m == 0 {
+                        continue;
+                    }
+                    let mut pos = scratch.buckets.offsets[m];
+                    let end = scratch.buckets.offsets[m + 1];
+                    while pos < end {
+                        let len = ROUTED_MAX_CHUNK.min(end - pos);
+                        let rows = &scratch.buckets.bucket_rows[pos..pos + len];
+                        pos += len;
+
+                        gather_rows(x_tile, rows, d, &mut scratch.x_gather);
+
+                        let y_step = Y_BATCH_SIZE.min(fine_m);
+                        let needed = len * y_step;
+                        if scratch.gemm_buf.len() < needed {
+                            scratch.gemm_buf.resize(needed, 0.0);
+                        }
+
+                        let mut j = 0;
+                        while j < fine_m {
+                            let cols = Y_BATCH_SIZE.min(fine_m - j);
+                            let y_offset = fine_start + j;
+                            crate::gemm::sgemm_ld(
+                                false,
+                                true,
+                                len,
+                                d,
+                                cols,
+                                &scratch.x_gather[..len * d],
+                                d,
+                                &fine[y_offset * d..(y_offset + cols) * d],
+                                d,
+                                &mut scratch.gemm_buf[..len * cols],
+                                cols,
+                            );
+                            let fine_norms = &norms_fine[y_offset..y_offset + cols];
+                            for (local_r, &row_u32) in rows.iter().enumerate() {
+                                let row_idx = row_u32 as usize;
+                                let norm_x = norms_x_tile[row_idx];
+                                let dot_row =
+                                    &scratch.gemm_buf[local_r * cols..(local_r + 1) * cols];
+                                let mut best_key = scratch.best_keys[row_idx];
+                                let mut best_dist = scratch.best_dists[row_idx];
+                                for (c, (&dot_val, &nf)) in
+                                    dot_row.iter().zip(fine_norms).enumerate()
+                                {
+                                    let dist = -2.0 * dot_val + norm_x + nf;
+                                    if dist > best_dist {
+                                        continue;
+                                    }
+                                    let key = rank_key(dist, (y_offset + c) as u32);
+                                    if key < best_key {
+                                        best_key = key;
+                                        best_dist = dist;
+                                    }
+                                }
+                                scratch.best_keys[row_idx] = best_key;
+                                scratch.best_dists[row_idx] = best_dist;
+                            }
+                            j += cols;
+                        }
+                    }
+                }
+
+                for (dst, &key) in out_tile.iter_mut().zip(&scratch.best_keys[..t]) {
+                    if key != u64::MAX {
+                        *dst = key as u32;
+                    }
+                }
+            },
+        );
+}
+
+/// Two-stage meso-to-fine SOAR replica assignment over the `meso_probes`
+/// nearest meso clusters.
+pub fn find_soar_replica_assignments_routed(
+    x: &[f32],
+    meso: &[f32],
+    fine: &[f32],
+    meso_offsets: &[usize],
+    n_x: usize,
+    n_meso: usize,
+    n_fine: usize,
+    d: usize,
+    norms_x: &[f32],
+    norms_meso: &[f32],
+    norms_fine: &[f32],
+    meso_probes: usize,
+    lambda: f32,
+    replicas: usize,
+    candidates: usize,
+    out_primary: &mut [u32],
+    out_secondary: &mut [u32],
+    exec: Exec,
+) {
+    assert!(meso_probes > 0, "meso_probes must be positive");
+    assert!(replicas > 0, "replicas must be positive");
+    let secondaries = replicas - 1;
+    assert!(out_primary.len() >= n_x);
+    assert!(out_secondary.len() >= n_x * secondaries);
+    debug_assert_eq!(meso_offsets.len(), n_meso + 1);
+    for v in out_primary.iter_mut().take(n_x) {
+        *v = 0;
+    }
+    for v in out_secondary.iter_mut().take(n_x * secondaries) {
+        *v = u32::MAX;
+    }
+    if n_x == 0 || n_meso == 0 || n_fine == 0 {
+        return;
+    }
+    if replicas < 2 || n_fine < 2 {
+        find_nearest_neighbor_routed(
+            x,
+            meso,
+            fine,
+            meso_offsets,
+            n_x,
+            n_meso,
+            n_fine,
+            d,
+            norms_x,
+            norms_meso,
+            norms_fine,
+            meso_probes,
+            out_primary,
+            exec,
+        );
+        return;
+    }
+    if meso_probes >= n_meso {
+        find_soar_replica_assignments_shortlist(
+            x,
+            fine,
+            n_x,
+            n_fine,
+            d,
+            norms_x,
+            norms_fine,
+            lambda,
+            replicas,
+            candidates,
+            out_primary,
+            out_secondary,
+            exec,
+        );
+        return;
+    }
+
+    let p = meso_probes;
+    let keep_cap = candidates.saturating_add(1);
+    let tile_rows = soar_routed_tile_rows(n_x, keep_cap);
+
+    exec.chunks_mut(&mut out_primary[..n_x], tile_rows)
+        .zip_chunks_mut(
+            &mut out_secondary[..n_x * secondaries],
+            tile_rows * secondaries,
+        )
+        .enumerate()
+        .for_each_init(
+            || RoutedSoarScratch::new(tile_rows, p, n_meso, n_x, n_fine, candidates, keep_cap),
+            |scratch, (tile_idx, (primary_tile, secondary_tile))| {
+                let i = tile_idx * tile_rows;
+                let t = primary_tile.len();
+                let x_tile = &x[i * d..(i + t) * d];
+                let norms_x_tile = &norms_x[i..i + t];
+
+                select_top_meso_tile(
+                    x_tile,
+                    meso,
+                    t,
+                    n_meso,
+                    d,
+                    norms_x_tile,
+                    norms_meso,
+                    p,
+                    &mut scratch.probed[..t * p],
+                    &mut scratch.meso_buf,
+                    Exec::Sequential,
+                );
+
+                if t * p < n_meso * SMALL_BUCKET_THRESHOLD {
+                    let probed_slice = &scratch.probed[..t * p];
+                    let rkeys = &mut scratch.heap_keys[..keep_cap];
+                    let rdots = &mut scratch.heap_dots[..keep_cap];
+                    for (r, (first, slots)) in primary_tile
+                        .iter_mut()
+                        .zip(secondary_tile.chunks_mut(secondaries))
+                        .enumerate()
+                    {
+                        let xr = &x_tile[r * d..(r + 1) * d];
+                        let norm_x = norms_x_tile[r];
+                        let mut hlen = 0_usize;
+                        let mut top_dist = f32::INFINITY;
+                        let mut top_key = u64::MAX;
+                        for &m in &probed_slice[r * p..(r + 1) * p] {
+                            let m = m as usize;
+                            for c in meso_offsets[m]..meso_offsets[m + 1] {
+                                let dot_val = dot(xr, &fine[c * d..(c + 1) * d]);
+                                let dist = -2.0 * dot_val + norm_x + norms_fine[c];
+                                if hlen < keep_cap {
+                                    rkeys[hlen] = rank_key(dist, c as u32);
+                                    rdots[hlen] = dot_val;
+                                    hlen += 1;
+                                    if hlen == keep_cap {
+                                        heapify_max(rkeys, rdots);
+                                        top_key = rkeys[0];
+                                        top_dist = unrank_dist(top_key);
+                                    }
+                                } else if dist > top_dist {
+                                    continue;
+                                } else {
+                                    let key = rank_key(dist, c as u32);
+                                    if key < top_key {
+                                        rkeys[0] = key;
+                                        rdots[0] = dot_val;
+                                        sift_down_max(rkeys, rdots, 0);
+                                        top_key = rkeys[0];
+                                        top_dist = unrank_dist(top_key);
+                                    }
+                                }
+                            }
+                        }
+                        if hlen == 0 {
+                            continue;
+                        }
+                        let mut best_pos = 0;
+                        let mut best_key = rkeys[0];
+                        for k in 1..hlen {
+                            if rkeys[k] < best_key {
+                                best_key = rkeys[k];
+                                best_pos = k;
+                            }
+                        }
+                        let primary_c = best_key as u32;
+                        let primary_dot = rdots[best_pos];
+                        *first = primary_c;
+                        if candidates == 0 {
+                            continue;
+                        }
+                        scratch.shortlist.short.clear();
+                        for k in 0..hlen {
+                            if k == best_pos {
+                                continue;
+                            }
+                            let key = rkeys[k];
+                            scratch.shortlist.short.push(Candidate {
+                                centroid: key as u32,
+                                cost: unrank_dist(key),
+                                dot: rdots[k],
+                            });
+                        }
+                        scratch.shortlist.short.sort_unstable_by_key(|c| c.centroid);
+                        let gram_cache = &mut scratch.gram_cache;
+                        scratch.shortlist.choose_with(
+                            slots,
+                            primary_c as usize,
+                            primary_dot,
+                            norm_x,
+                            norms_fine,
+                            lambda,
+                            |a, b| gram_cache.dot_centroids(a, b, fine, d),
+                        );
+                    }
+                    return;
+                }
+
+                scratch.buckets.fill(&scratch.probed[..t * p], t, p, n_meso);
+                scratch.heap_lens[..t].fill(0);
+                scratch.row_top_dist[..t].fill(f32::INFINITY);
+
+                for m in 0..n_meso {
+                    let fine_start = meso_offsets[m];
+                    let fine_end = meso_offsets[m + 1];
+                    let fine_m = fine_end - fine_start;
+                    if fine_m == 0 {
+                        continue;
+                    }
+                    let mut pos = scratch.buckets.offsets[m];
+                    let end = scratch.buckets.offsets[m + 1];
+                    while pos < end {
+                        let len = ROUTED_MAX_CHUNK.min(end - pos);
+                        let rows = &scratch.buckets.bucket_rows[pos..pos + len];
+                        pos += len;
+
+                        gather_rows(x_tile, rows, d, &mut scratch.x_gather);
+
+                        let y_step = Y_BATCH_SIZE.min(fine_m);
+                        let needed = len * y_step;
+                        if scratch.gemm_buf.len() < needed {
+                            scratch.gemm_buf.resize(needed, 0.0);
+                        }
+
+                        let mut j = 0;
+                        while j < fine_m {
+                            let cols = Y_BATCH_SIZE.min(fine_m - j);
+                            let y_offset = fine_start + j;
+                            crate::gemm::sgemm_ld(
+                                false,
+                                true,
+                                len,
+                                d,
+                                cols,
+                                &scratch.x_gather[..len * d],
+                                d,
+                                &fine[y_offset * d..(y_offset + cols) * d],
+                                d,
+                                &mut scratch.gemm_buf[..len * cols],
+                                cols,
+                            );
+                            let fine_norms = &norms_fine[y_offset..y_offset + cols];
+                            for (local_r, &row_u32) in rows.iter().enumerate() {
+                                let row_idx = row_u32 as usize;
+                                let norm_x = norms_x_tile[row_idx];
+                                let dot_row =
+                                    &scratch.gemm_buf[local_r * cols..(local_r + 1) * cols];
+                                let base = row_idx * keep_cap;
+                                let rkeys = &mut scratch.heap_keys[base..base + keep_cap];
+                                let rdots = &mut scratch.heap_dots[base..base + keep_cap];
+                                let mut hlen = scratch.heap_lens[row_idx];
+                                let mut top_dist = scratch.row_top_dist[row_idx];
+
+                                if hlen == keep_cap {
+                                    let mut top_key = rkeys[0];
+                                    for (c, (&dot_val, &nf)) in
+                                        dot_row.iter().zip(fine_norms).enumerate()
+                                    {
+                                        let dist = -2.0 * dot_val + norm_x + nf;
+                                        if dist > top_dist {
+                                            continue;
+                                        }
+                                        let key = rank_key(dist, (y_offset + c) as u32);
+                                        if key < top_key {
+                                            rkeys[0] = key;
+                                            rdots[0] = dot_val;
+                                            sift_down_max(rkeys, rdots, 0);
+                                            top_key = rkeys[0];
+                                            top_dist = unrank_dist(top_key);
+                                        }
+                                    }
+                                    scratch.row_top_dist[row_idx] = top_dist;
+                                } else {
+                                    let mut top_key = u64::MAX;
+                                    for (c, (&dot_val, &nf)) in
+                                        dot_row.iter().zip(fine_norms).enumerate()
+                                    {
+                                        let dist = -2.0 * dot_val + norm_x + nf;
+                                        if hlen < keep_cap {
+                                            rkeys[hlen] = rank_key(dist, (y_offset + c) as u32);
+                                            rdots[hlen] = dot_val;
+                                            hlen += 1;
+                                            if hlen == keep_cap {
+                                                heapify_max(rkeys, rdots);
+                                                top_key = rkeys[0];
+                                                top_dist = unrank_dist(top_key);
+                                            }
+                                        } else if dist > top_dist {
+                                            continue;
+                                        } else {
+                                            let key = rank_key(dist, (y_offset + c) as u32);
+                                            if key < top_key {
+                                                rkeys[0] = key;
+                                                rdots[0] = dot_val;
+                                                sift_down_max(rkeys, rdots, 0);
+                                                top_key = rkeys[0];
+                                                top_dist = unrank_dist(top_key);
+                                            }
+                                        }
+                                    }
+                                    scratch.heap_lens[row_idx] = hlen;
+                                    scratch.row_top_dist[row_idx] = top_dist;
+                                }
+                            }
+                            j += cols;
+                        }
+                    }
+                }
+
+                for (r, (first, slots)) in primary_tile
+                    .iter_mut()
+                    .zip(secondary_tile.chunks_mut(secondaries))
+                    .enumerate()
+                {
+                    let hlen = scratch.heap_lens[r];
+                    if hlen == 0 {
+                        continue;
+                    }
+                    let base = r * keep_cap;
+                    let rkeys = &scratch.heap_keys[base..base + hlen];
+                    let rdots = &scratch.heap_dots[base..base + hlen];
+                    let mut best_pos = 0;
+                    let mut best_key = rkeys[0];
+                    for k in 1..hlen {
+                        if rkeys[k] < best_key {
+                            best_key = rkeys[k];
+                            best_pos = k;
+                        }
+                    }
+                    let primary_c = best_key as u32;
+                    let primary_dot = rdots[best_pos];
+                    *first = primary_c;
+                    if candidates == 0 {
+                        continue;
+                    }
+                    scratch.shortlist.short.clear();
+                    for k in 0..hlen {
+                        if k == best_pos {
+                            continue;
+                        }
+                        let key = rkeys[k];
+                        scratch.shortlist.short.push(Candidate {
+                            centroid: key as u32,
+                            cost: unrank_dist(key),
+                            dot: rdots[k],
+                        });
+                    }
+                    scratch.shortlist.short.sort_unstable_by_key(|c| c.centroid);
+                    let gram_cache = &mut scratch.gram_cache;
+                    scratch.shortlist.choose_with(
+                        slots,
+                        primary_c as usize,
+                        primary_dot,
+                        norms_x_tile[r],
+                        norms_fine,
+                        lambda,
+                        |a, b| gram_cache.dot_centroids(a, b, fine, d),
+                    );
+                }
+            },
+        );
 }

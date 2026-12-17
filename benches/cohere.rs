@@ -16,8 +16,8 @@ use std::sync::{Arc, OnceLock};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use superkmeans::{
-    HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism, SuperKMeans,
-    SuperKMeansConfig, rayon,
+    AssignmentMode, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, Matrix, Parallelism,
+    SuperKMeans, SuperKMeansConfig, rayon,
 };
 
 const N: usize = 10_000_000;
@@ -142,11 +142,9 @@ fn bench_assign(c: &mut Criterion) {
             .unwrap()
             .centroids
     };
-    let (hier_centroids, hier_k) = {
+    let hier_trained = {
         let kmeans = hierarchical(&pool);
-        let trained = kmeans.train(&mut Matrix::new(data, N, D));
-        let k = trained.n_clusters();
-        (trained.centroids, k)
+        kmeans.train(&mut Matrix::new(data, N, D))
     };
 
     let mut group = c.benchmark_group("assign");
@@ -167,22 +165,45 @@ fn bench_assign(c: &mut Criterion) {
         },
     );
 
-    group.bench_function(
-        BenchmarkId::new(
-            "HierarchicalSuperKMeans",
-            format!("n{N}_leaf{HIER_TARGET_LEAF_SIZE}_d{D}"),
+    for (label, mode) in [
+        ("Exact", AssignmentMode::Exact),
+        (
+            "Approximate_10pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.10,
+            },
         ),
-        |b| {
-            let kmeans = hierarchical(&pool);
-            b.iter(|| {
-                let assignments = kmeans.assign(
-                    Matrix::new(black_box(data), N, D),
-                    Matrix::new(black_box(&hier_centroids), hier_k, D),
-                );
-                black_box(assignments);
-            });
-        },
-    );
+        (
+            "Approximate_25pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.25,
+            },
+        ),
+        (
+            "Approximate_50pct",
+            AssignmentMode::Approximate {
+                meso_probe_fraction: 0.50,
+            },
+        ),
+    ] {
+        group.bench_function(
+            BenchmarkId::new(
+                format!("HierarchicalSuperKMeans/{label}"),
+                format!("n{N}_leaf{HIER_TARGET_LEAF_SIZE}_d{D}"),
+            ),
+            |b| {
+                let kmeans = hierarchical(&pool);
+                b.iter(|| {
+                    let assignments = kmeans.assign_with_mode(
+                        Matrix::new(black_box(data), N, D),
+                        black_box(&hier_trained),
+                        mode,
+                    );
+                    black_box(assignments);
+                });
+            },
+        );
+    }
 
     group.finish();
 }
