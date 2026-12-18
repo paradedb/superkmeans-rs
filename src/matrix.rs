@@ -134,6 +134,45 @@ impl PartialEq for Matrix<'_> {
 
 impl Eq for Matrix<'_> {}
 
+/// A row-major `n × d` block lent to training, which works in it: its rows are
+/// rotated in place, and what they hold afterwards is unspecified.
+///
+/// One buffer can be split into the blocks of several clusters that are trained
+/// at once, with no copy made of any.
+#[derive(Debug)]
+pub struct MatrixMut<'a> {
+    data: &'a mut [f32],
+    d: usize,
+}
+
+impl<'a> MatrixMut<'a> {
+    /// View `data` as an `n × d` row-major matrix.
+    ///
+    /// # Panics
+    ///
+    /// As [`Matrix::new`].
+    pub fn new(data: &'a mut [f32], n: usize, d: usize) -> Self {
+        let _ = Matrix::new(data, n, d);
+        Self { data, d }
+    }
+
+    pub fn as_matrix(&self) -> Matrix<'_> {
+        Matrix::new(self.data, self.data.len() / self.d, self.d)
+    }
+
+    /// The same block, borrowed from this one.
+    pub(crate) fn reborrow(&mut self) -> MatrixMut<'_> {
+        MatrixMut {
+            data: self.data,
+            d: self.d,
+        }
+    }
+
+    pub(crate) fn into_slice(self) -> &'a mut [f32] {
+        self.data
+    }
+}
+
 /// Iterator of [`Matrix`] row-chunks produced by [`Matrix::chunks`].
 ///
 /// [`Clone`], so an [`IterDataset`](crate::IterDataset) can replay each chunk.

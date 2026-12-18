@@ -210,9 +210,6 @@ pub(crate) struct Run<'a> {
     /// 0-based index of the pass in progress, or of the last one run.
     iteration: u32,
     pub(crate) stats: Vec<SuperKMeansIterationStats>,
-
-    /// SGEMM output scratch, grown once and reused across passes.
-    gemm_buf: Vec<f32>,
 }
 
 /// Assign row-major vectors to their nearest centroids without constructing a trainer.
@@ -245,7 +242,6 @@ fn nearest_centroids(vectors: Matrix<'_>, centroids: Matrix<'_>, exec: Exec) -> 
     let mut result_distances = vec![0.0_f32; n_vectors];
     let vector_norms = squared_norms(vectors.as_slice(), n_vectors, d, exec);
     let centroid_norms = squared_norms(centroids.as_slice(), n_centroids, d, exec);
-    let mut buf = Vec::new();
     batch::find_nearest_neighbor(
         vectors.as_slice(),
         centroids.as_slice(),
@@ -256,7 +252,6 @@ fn nearest_centroids(vectors: Matrix<'_>, centroids: Matrix<'_>, exec: Exec) -> 
         &centroid_norms,
         &mut result_assignments,
         &mut result_distances,
-        &mut buf,
         exec,
     );
     result_assignments
@@ -469,8 +464,8 @@ impl SuperKMeans {
 
     /// Cluster `data` into `n_clusters` groups.
     ///
-    /// A [`Matrix`] or [`Vectors`](crate::Vectors) is trained in memory, and an
-    /// owned [`Vectors`](crate::Vectors) is rotated in place. Any other
+    /// A [`Matrix`], [`MatrixMut`](crate::MatrixMut) or [`Vectors`](crate::Vectors)
+    /// is trained in memory, the last two rotated in place. Any other
     /// [`Dataset`] is scanned on the calling thread, and each batch it yields
     /// is clustered where the model computes.
     ///
@@ -509,7 +504,7 @@ impl SuperKMeans {
         assert!(n_clusters > 0, "n_clusters must be positive");
         let run = match data.contiguous() {
             Some(block) => self.compute(|exec| self.train_block(block, n_clusters, exec)),
-            None => self.train_stream(data, n_clusters, self.config.iters, self.rotates())?,
+            None => self.train_stream(data, None, n_clusters, self.config.iters, self.rotates())?,
         };
         Ok(self.compute(|exec| {
             let rotated_centroids = self
@@ -593,20 +588,57 @@ impl SuperKMeans {
     }
 
     /// Lloyd over a scan, one pass of `data` per iteration, seeded with a
-    /// reservoir sample. `rotate` moves each batch into the pruning domain.
+    /// reservoir sample. `rows` is how many the scan yields, when the caller
+    /// knows. `rotate` moves each batch into the pruning domain.
     pub(crate) fn train_stream<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
+        rows: Option<usize>,
         k: usize,
         iters: u32,
         rotate: bool,
     ) -> Result<Run<'_>, D::Error> {
-        let (n, sample) = self.reservoir_sample(data, k)?;
+        let (n, sample) = self.starting_rows(data, rows, k)?;
         expect_enough_rows(n, k);
         let seeds = self.compute(|exec| self.to_pruning_domain(&sample, k, rotate, exec));
         let mut run = Run::new(self, k, n, iters, seeds);
         run.fit_stream(data, rotate)?;
         Ok(run)
+    }
+
+    /// The number of rows `data` scans, and the `k` of them a run starts from.
+    ///
+    /// When the number is known, which rows they are follows from the seed, and
+    /// a dataset that can read them by themselves saves the pass.
+    fn starting_rows<D: Dataset + ?Sized>(
+        &self,
+        data: &mut D,
+        rows: Option<usize>,
+        k: usize,
+    ) -> Result<(usize, Vec<f32>), D::Error> {
+        if let Some(n) = rows
+            && n >= k
+        {
+            let mut sample = vec![0.0_f32; k * self.d];
+            if data.read_rows(&self.reservoir_positions(n, k), &mut sample)? {
+                return Ok((n, sample));
+            }
+        }
+        self.reservoir_sample(data, k)
+    }
+
+    /// The scan positions of the rows [`Self::reservoir_sample`] ends up with on
+    /// a scan of `n` rows, at least `k`.
+    fn reservoir_positions(&self, n: usize, k: usize) -> Vec<u32> {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.config.seed);
+        let mut positions: Vec<u32> = (0..k as u32).collect();
+        for row in k..n {
+            let slot = rng.gen_range(0..=row);
+            if slot < k {
+                positions[slot] = row as u32;
+            }
+        }
+        positions
     }
 
     /// One pass: count the rows and reservoir-sample `k` of them
@@ -673,29 +705,31 @@ impl SuperKMeans {
 
     /// Run `body` over the block's rows in the pruning domain.
     ///
-    /// A borrowed block is copied. An owned block is rotated in place and
-    /// keeps whatever `body` leaves in it.
+    /// A borrowed block is copied. An owned or lent block is rotated in place
+    /// and keeps whatever `body` leaves in it.
     pub(crate) fn with_rotated<R>(
         &self,
         block: Contiguous<'_>,
         exec: Exec,
         body: impl FnOnce(&mut [f32]) -> R,
     ) -> R {
-        match block {
-            Contiguous::Borrowed(matrix) => body(&mut self.to_pruning_domain(
-                matrix.as_slice(),
-                matrix.n(),
-                self.rotates(),
-                exec,
-            )),
-            Contiguous::Owned(vectors) => {
-                if self.rotates() {
-                    let n = vectors.n();
-                    self.pruner.rotate_in_place(&mut vectors.data, n, exec);
-                }
-                body(&mut vectors.data)
+        let rows = match block {
+            Contiguous::Borrowed(matrix) => {
+                return body(&mut self.to_pruning_domain(
+                    matrix.as_slice(),
+                    matrix.n(),
+                    self.rotates(),
+                    exec,
+                ));
             }
+            Contiguous::Owned(vectors) => &mut vectors.data[..],
+            Contiguous::Lent(matrix) => matrix.into_slice(),
+        };
+        if self.rotates() {
+            let n = rows.len() / self.d;
+            self.pruner.rotate_in_place(rows, n, exec);
         }
+        body(rows)
     }
 
     /// Pruning-domain centroids as training returns them: unrotated when
@@ -839,7 +873,6 @@ impl SuperKMeans {
                 &self.pruner,
                 partial_d,
                 &mut vec![0_usize; n_vectors],
-                &mut Vec::new(),
                 exec,
             );
 
@@ -906,7 +939,6 @@ impl<'a> Run<'a> {
             partial_d: skm.initial_partial_d(),
             iteration: 0,
             stats: Vec::new(),
-            gemm_buf: Vec::new(),
         }
     }
 
@@ -986,7 +1018,6 @@ impl<'a> Run<'a> {
                 &self.centroid_norms,
                 &mut self.assignments,
                 &mut scratch.distances,
-                &mut self.gemm_buf,
                 exec,
             );
         } else {
@@ -1014,7 +1045,6 @@ impl<'a> Run<'a> {
                 &skm.pruner,
                 self.partial_d as usize,
                 &mut scratch.not_pruned_counts,
-                &mut self.gemm_buf,
                 exec,
             );
         }
@@ -1083,7 +1113,7 @@ impl<'a> Run<'a> {
         });
 
         let mut offset = 0usize;
-        let mut sse = 0.0_f64;
+        let mut sse = GroupedSum::default();
         let mut not_pruned = 0.0_f64;
         {
             let pruner = &skm.pruner;
@@ -1091,7 +1121,6 @@ impl<'a> Run<'a> {
             let prev_centroids = &self.prev_centroids;
             let centroid_norms = &self.centroid_norms;
             let assignments = &mut self.assignments;
-            let gemm_buf = &mut self.gemm_buf;
             let sums = &mut self.horizontal_centroids;
             let cluster_sizes = &mut self.cluster_sizes;
             let StreamScratch {
@@ -1101,66 +1130,68 @@ impl<'a> Run<'a> {
                 not_pruned_counts,
             } = scratch;
 
-            dataset::visit_work_batches(data, d, X_BATCH_SIZE, coalesce, |batch| {
-                skm.compute(|exec| {
-                    let n = batch.n();
-                    assert!(
-                        offset + n <= n_samples,
-                        "dataset yielded more rows than on its first pass ({n_samples})"
+            let mut assign_and_add = |batch: Matrix<'_>, exec: Exec| {
+                let n = batch.n();
+                assert!(
+                    offset + n <= n_samples,
+                    "dataset yielded more rows than on its first pass ({n_samples})"
+                );
+                let x: &[f32] = if rotate {
+                    rotated.resize(n * d, 0.0);
+                    pruner.rotate(batch.as_slice(), rotated, n, exec);
+                    &rotated[..]
+                } else {
+                    batch.as_slice()
+                };
+                let knn = &mut assignments[offset..offset + n];
+                distances.resize(n, 0.0);
+
+                if gemm_only {
+                    let centroids = &prev_centroids[..n_clusters * d];
+                    batch::find_nearest_neighbor_of_new_rows(
+                        x,
+                        centroids,
+                        d,
+                        centroid_norms,
+                        knn,
+                        distances,
+                        exec,
                     );
-                    let x: &[f32] = if rotate {
-                        rotated.resize(n * d, 0.0);
-                        pruner.rotate(batch.as_slice(), rotated, n, exec);
-                        &rotated[..]
-                    } else {
-                        batch.as_slice()
-                    };
-                    let knn = &mut assignments[offset..offset + n];
-                    distances.resize(n, 0.0);
+                } else {
+                    let norms = squared_norms_partial(x, n, d, partial_d, exec);
+                    not_pruned_counts.clear();
+                    not_pruned_counts.resize(n, 0);
+                    batch::find_nearest_neighbor_with_pruning(
+                        x,
+                        prev_centroids,
+                        n,
+                        n_clusters,
+                        d,
+                        vertical_d,
+                        horizontal_d,
+                        &norms,
+                        centroid_norms,
+                        knn,
+                        distances,
+                        pruner,
+                        partial_d,
+                        not_pruned_counts,
+                        exec,
+                    );
+                    not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
+                }
 
-                    if gemm_only {
-                        let norms = squared_norms(x, n, d, exec);
-                        batch::find_nearest_neighbor(
-                            x,
-                            prev_centroids,
-                            n,
-                            n_clusters,
-                            d,
-                            &norms,
-                            centroid_norms,
-                            knn,
-                            distances,
-                            gemm_buf,
-                            exec,
-                        );
-                    } else {
-                        let norms = squared_norms_partial(x, n, d, partial_d, exec);
-                        not_pruned_counts.clear();
-                        not_pruned_counts.resize(n, 0);
-                        batch::find_nearest_neighbor_with_pruning(
-                            x,
-                            prev_centroids,
-                            n,
-                            n_clusters,
-                            d,
-                            vertical_d,
-                            horizontal_d,
-                            &norms,
-                            centroid_norms,
-                            knn,
-                            distances,
-                            pruner,
-                            partial_d,
-                            not_pruned_counts,
-                            gemm_buf,
-                            exec,
-                        );
-                        not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
+                sse.add(distances);
+                accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
+                offset += n;
+            };
+            dataset::visit_work_batches(data, d, X_BATCH_SIZE, coalesce, |batch| {
+                // A rotated batch is a copy, so a long one is rotated in parts.
+                let rows = if rotate { X_BATCH_SIZE } else { batch.n() };
+                skm.compute(|exec| {
+                    for part in batch.chunks(rows) {
+                        assign_and_add(part, exec);
                     }
-
-                    sse += distances.iter().map(|&dist| dist as f64).sum::<f64>();
-                    accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
-                    offset += n;
                 });
             })?;
         }
@@ -1190,7 +1221,7 @@ impl<'a> Run<'a> {
             );
             (revived, shift)
         });
-        self.push_iteration_stats(sse, shift, empty_revived, small_revived, pruning);
+        self.push_iteration_stats(sse.total(), shift, empty_revived, small_revived, pruning);
         Ok(())
     }
 
@@ -1428,6 +1459,35 @@ struct RowScratch {
     norms: Vec<f32>,
     distances: Vec<f32>,
     not_pruned_counts: Vec<usize>,
+}
+
+/// The sum of a pass's distances, taken [`X_BATCH_SIZE`] at a time from the
+/// start of the scan, so that it does not depend on how the scan is batched.
+#[derive(Default)]
+struct GroupedSum {
+    groups: f64,
+    /// The sum of the distances since the last full group, and how many.
+    group: f64,
+    len: usize,
+}
+
+impl GroupedSum {
+    fn add(&mut self, mut distances: &[f32]) {
+        while !distances.is_empty() {
+            let (head, tail) = distances.split_at(distances.len().min(X_BATCH_SIZE - self.len));
+            self.group = head.iter().fold(self.group, |sum, &dist| sum + dist as f64);
+            self.len += head.len();
+            if self.len == X_BATCH_SIZE {
+                self.groups += std::mem::take(&mut self.group);
+                self.len = 0;
+            }
+            distances = tail;
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.groups + self.group
+    }
 }
 
 /// Buffers reused across the work batches of every streaming pass; each is

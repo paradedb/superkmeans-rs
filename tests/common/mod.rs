@@ -36,7 +36,10 @@ impl<'a> LocalStream<'a> {
 impl Dataset for LocalStream<'_> {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Self::Error> {
+    fn for_each_batch(
+        &mut self,
+        f: &mut (dyn FnMut(Matrix<'_>) + Send),
+    ) -> Result<(), Self::Error> {
         for chunk in self.matrix.chunks(self.chunk_rows) {
             f(chunk);
         }

@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use crate::matrix::{Matrix, Vectors};
+use crate::matrix::{Matrix, MatrixMut, Vectors};
 
 /// One contiguous `n × d` sample from [`Dataset::contiguous`].
 pub enum Contiguous<'a> {
@@ -10,6 +10,8 @@ pub enum Contiguous<'a> {
     Borrowed(Matrix<'a>),
     /// Owned block. Training rotates [`Vectors::data`] in place.
     Owned(&'a mut Vectors),
+    /// Lent block. Training rotates it in place.
+    Lent(MatrixMut<'a>),
 }
 
 impl Contiguous<'_> {
@@ -17,16 +19,17 @@ impl Contiguous<'_> {
         match self {
             Self::Borrowed(matrix) => *matrix,
             Self::Owned(vectors) => vectors.as_matrix(),
+            Self::Lent(matrix) => matrix.as_matrix(),
         }
     }
 }
 
 /// A sequential scan of row-major [`Matrix`] batches that can be replayed.
 ///
-/// Streaming training walks the data once to pick the starting centroids and
-/// once per Lloyd iteration, so every call to [`Dataset::for_each_batch`] must
-/// yield the **same vectors in the same order**. Rows are identified by their
-/// 0-based position in that order.
+/// Streaming training walks the data once per Lloyd iteration, and once before
+/// to pick the starting centroids unless it can read those rows by themselves, so
+/// every call to [`Dataset::for_each_batch`] must yield the **same vectors in the
+/// same order**. Rows are identified by their 0-based position in that order.
 ///
 /// Each batch is `n × d` (`n` may be 1). Training packs small batches into
 /// GEMM-sized work batches, so yielding one vector at a time is correct but
@@ -36,14 +39,35 @@ pub trait Dataset {
     type Error;
 
     /// Call `f` once per batch, in order. Stops at the first error.
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Self::Error>;
+    ///
+    /// `f` runs the k-means step over the batch where the model computes. It may
+    /// be called from another thread, so a source can read its next batch
+    /// meanwhile.
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send))
+    -> Result<(), Self::Error>;
 
     /// The whole sample when it is one contiguous block.
     ///
-    /// The default is [`None`], and training streams. [`Matrix`] and [`Vectors`]
-    /// return themselves.
+    /// The default is [`None`], and training streams. [`Matrix`], [`MatrixMut`]
+    /// and [`Vectors`] return themselves.
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
         None
+    }
+
+    /// Copy the vectors at the scan positions `rows` into `out`, one after the
+    /// other, and return `true`. A source that can only scan returns `false`, and
+    /// its starting centroids take a pass of their own.
+    ///
+    /// The default copies them out of the [`Self::contiguous`] block.
+    fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> Result<bool, Self::Error> {
+        let Some(block) = self.contiguous() else {
+            return Ok(false);
+        };
+        let matrix = block.as_matrix();
+        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(matrix.d())) {
+            out.copy_from_slice(matrix.row(row as usize));
+        }
+        Ok(true)
     }
 }
 
@@ -68,7 +92,7 @@ where
 {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         for matrix in self.iter.clone() {
             if !matrix.is_empty() {
                 f(matrix);
@@ -81,7 +105,7 @@ where
 impl Dataset for Matrix<'_> {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         if !self.is_empty() {
             f(*self);
         }
@@ -96,7 +120,7 @@ impl Dataset for Matrix<'_> {
 impl Dataset for Vectors {
     type Error = Infallible;
 
-    fn for_each_batch(&mut self, f: &mut dyn FnMut(Matrix<'_>)) -> Result<(), Infallible> {
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
         if !self.as_matrix().is_empty() {
             f(self.as_matrix());
         }
@@ -108,11 +132,26 @@ impl Dataset for Vectors {
     }
 }
 
-/// Walk `data`, coalescing small matrices and splitting large ones so each
-/// call to `f` sees about `batch_rows` vectors (the GEMM / rayon width).
+impl Dataset for MatrixMut<'_> {
+    type Error = Infallible;
+
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
+        if !self.as_matrix().is_empty() {
+            f(self.as_matrix());
+        }
+        Ok(())
+    }
+
+    fn contiguous(&mut self) -> Option<Contiguous<'_>> {
+        Some(Contiguous::Lent(self.reborrow()))
+    }
+}
+
+/// Walk `data`, packing small matrices together so that each call to `f` but the
+/// last sees at least `batch_rows` vectors (the GEMM / rayon width).
 ///
-/// Large batches are split without copying; smaller ones are packed into
-/// `buf`.
+/// A batch that long by itself is handed on as it is; smaller ones are copied
+/// into `buf`.
 pub(crate) fn visit_work_batches<D, F>(
     data: &mut D,
     d: usize,
@@ -122,7 +161,7 @@ pub(crate) fn visit_work_batches<D, F>(
 ) -> Result<(), D::Error>
 where
     D: Dataset + ?Sized,
-    F: FnMut(Matrix<'_>),
+    F: FnMut(Matrix<'_>) + Send,
 {
     assert!(d > 0, "dimensionality must be positive");
     assert!(batch_rows > 0, "batch_rows must be positive");
@@ -139,26 +178,24 @@ where
             return;
         }
 
-        if buf.is_empty() && matrix.n() >= batch_rows {
-            for chunk in matrix.chunks(batch_rows) {
-                if chunk.n() == batch_rows {
-                    f(chunk);
-                } else {
-                    buf.extend_from_slice(chunk.as_slice());
-                }
-            }
-            return;
+        // Fill up what is held before a batch that stands by itself.
+        let missing = match buf.is_empty() && matrix.n() >= batch_rows {
+            true => 0,
+            false => (batch_rows - buf.len() / d).min(matrix.n()),
+        };
+        let (packed, rest) = matrix.as_slice().split_at(missing * d);
+        if buf.is_empty() && !packed.is_empty() {
+            buf.reserve(batch_rows * d);
         }
-
-        for row in matrix.rows() {
-            if buf.is_empty() {
-                buf.reserve(batch_rows * d);
-            }
-            buf.extend_from_slice(row);
-            if buf.len() == batch_rows * d {
-                f(Matrix::new(buf, batch_rows, d));
-                buf.clear();
-            }
+        buf.extend_from_slice(packed);
+        if buf.len() == batch_rows * d {
+            f(Matrix::new(buf, batch_rows, d));
+            buf.clear();
+        }
+        if rest.len() >= batch_rows * d {
+            f(Matrix::new(rest, rest.len() / d, d));
+        } else {
+            buf.extend_from_slice(rest);
         }
     })?;
 
@@ -175,7 +212,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packs_unit_matrices_and_splits_large_ones() {
+    fn packs_unit_matrices_and_passes_large_ones() {
         let data: Vec<f32> = (0..20).map(|i| i as f32).collect();
         let d = 2;
         let matrices: Vec<Matrix<'_>> = data.chunks(d).map(Matrix::vector).collect();
@@ -192,25 +229,25 @@ mod tests {
         assert_eq!(seen[3].0, 1);
         assert_eq!(seen[3].1, vec![18.0, 19.0]);
 
-        // A single large matrix is split without changing values.
+        // A single large matrix is handed on where it is.
         let mut whole = Matrix::new(&data, 10, d);
-        let mut sizes = Vec::new();
+        let mut seen = Vec::new();
         visit_work_batches(&mut whole, d, 4, &mut buf, |m| {
-            sizes.push(m.n());
+            seen.push((m.n(), m.as_slice().as_ptr().addr()));
         })
         .unwrap();
-        assert_eq!(sizes, vec![4, 4, 2]);
+        assert_eq!(seen, vec![(10, data.as_ptr().addr())]);
     }
 
-    /// A short tail of a large matrix is packed together with whatever comes
-    /// next rather than handed on as its own tiny batch.
+    /// Matrices too small to stand by themselves are packed with whatever comes
+    /// next rather than handed on as tiny batches.
     #[test]
-    fn short_tails_are_packed_with_the_next_matrix() {
+    fn short_matrices_are_packed_with_the_next() {
         let data: Vec<f32> = (0..14).map(|i| i as f32).collect();
         let d = 2;
-        let (first, second) = data.split_at(5 * d);
+        let (first, second) = data.split_at(3 * d);
         let mut dataset =
-            IterDataset::new([Matrix::new(first, 5, d), Matrix::new(second, 2, d)].into_iter());
+            IterDataset::new([Matrix::new(first, 3, d), Matrix::new(second, 4, d)].into_iter());
 
         let mut buf = Vec::new();
         let mut seen = Vec::new();
@@ -248,7 +285,7 @@ mod tests {
             type Error = &'static str;
             fn for_each_batch(
                 &mut self,
-                f: &mut dyn FnMut(Matrix<'_>),
+                f: &mut (dyn FnMut(Matrix<'_>) + Send),
             ) -> Result<(), &'static str> {
                 f(Matrix::vector(&[1.0, 2.0]));
                 Err("disk on fire")

@@ -10,6 +10,7 @@ use crate::common::{MINI_BATCH_SIZE, X_BATCH_SIZE, Y_BATCH_SIZE};
 use crate::distance::{dot, l2_squared};
 use crate::parallelism::Exec;
 use crate::pdxearch::top1_partial_search;
+use crate::utils::squared_norms_partial_sequential;
 
 /// Compute `out[i * ldc + j] = dot(x[i, :effective_d], y[j, :effective_d])`; `ldc` is the
 /// row stride of `out`, at least `batch_n_y`.
@@ -554,18 +555,10 @@ pub(crate) fn find_soar_replica_assignments_shortlist(
     }
 }
 
-/// Grow `buf` so one SGEMM batch (up to `X_BATCH_SIZE × Y_BATCH_SIZE`, clamped
-/// to the problem size) fits. The buffer is caller-owned and reused across
-/// calls, so this avoids re-allocating (and page-faulting) it every iteration.
-/// The GEMM writes the used region with beta=0, so stale contents are fine.
-fn ensure_buf(buf: &mut Vec<f32>, n_x: usize, n_y: usize) {
-    let required = X_BATCH_SIZE.min(n_x) * Y_BATCH_SIZE.min(n_y);
-    if buf.len() < required {
-        buf.resize(required, 0.0);
-    }
-}
-
 /// Brute-force top-1 nearest-centroid search via batched SGEMM.
+///
+/// A task takes [`MINI_BATCH_SIZE`] rows against every centroid and scans their
+/// products while they are in its cache.
 pub fn find_nearest_neighbor(
     x: &[f32],
     y: &[f32],
@@ -576,72 +569,115 @@ pub fn find_nearest_neighbor(
     norms_y: &[f32],
     out_knn: &mut [u32],
     out_distances: &mut [f32],
-    buf: &mut Vec<f32>,
     exec: Exec,
 ) {
-    for v in out_distances.iter_mut().take(n_x) {
-        *v = f32::MAX;
-    }
-    for v in out_knn.iter_mut().take(n_x) {
-        *v = 0;
-    }
+    let (y, norms_y) = (&y[..n_y * d], &norms_y[..n_y]);
+    exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
+        .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
+        .enumerate()
+        .for_each_init(Vec::new, |products, (mb, (knn, distances))| {
+            let first = mb * MINI_BATCH_SIZE;
+            let x = &x[first * d..(first + knn.len()) * d];
+            let norms_x = &norms_x[first..first + knn.len()];
+            nearest_of_rows(x, y, d, norms_x, norms_y, knn, distances, products);
+        });
+}
 
-    ensure_buf(buf, n_x, n_y);
+/// [`find_nearest_neighbor`] for rows seen once, whose norms each task takes as
+/// it gets to them.
+pub(crate) fn find_nearest_neighbor_of_new_rows(
+    x: &[f32],
+    y: &[f32],
+    d: usize,
+    norms_y: &[f32],
+    out_knn: &mut [u32],
+    out_distances: &mut [f32],
+    exec: Exec,
+) {
+    exec.chunks_mut(out_knn, MINI_BATCH_SIZE)
+        .zip_chunks_mut(out_distances, MINI_BATCH_SIZE)
+        .enumerate()
+        .for_each_init(Vec::new, |products, (mb, (knn, distances))| {
+            let first = mb * MINI_BATCH_SIZE;
+            let x = &x[first * d..(first + knn.len()) * d];
+            let norms_x = squared_norms_partial_sequential(x, knn.len(), d, d);
+            nearest_of_rows(x, y, d, &norms_x, norms_y, knn, distances, products);
+        });
+}
 
-    let mut i = 0;
-    while i < n_x {
-        let batch_n_x = X_BATCH_SIZE.min(n_x - i);
-        let batch_x_p = &x[i * d..(i + batch_n_x) * d];
-
-        let mut j = 0;
-        while j < n_y {
-            let batch_n_y = Y_BATCH_SIZE.min(n_y - j);
-            let batch_y_p = &y[j * d..(j + batch_n_y) * d];
-
-            blas_dot_products(
-                batch_x_p,
-                batch_y_p,
-                batch_n_x,
-                batch_n_y,
-                d,
-                d,
-                &mut buf[..batch_n_x * batch_n_y],
-                batch_n_y,
-                exec,
-            );
-
-            let dist_window = &mut out_distances[i..i + batch_n_x];
-            let knn_window = &mut out_knn[i..i + batch_n_x];
-            let nx = norms_x;
-            let ny = norms_y;
-            let j_off = j;
-
-            exec.chunks_mut(&mut buf[..batch_n_x * batch_n_y], batch_n_y)
-                .zip_iter_mut(dist_window)
-                .zip_iter_mut(knn_window)
-                .enumerate()
-                .for_each(|(r, ((row, best_d), best_idx))| {
-                    let norm_x_i = nx[i + r];
-                    let mut min_v = f32::MAX;
-                    let mut min_c: u32 = 0;
-                    for c in 0..batch_n_y {
-                        let v = -2.0 * row[c] + norm_x_i + ny[j_off + c];
-                        row[c] = v;
-                        if v < min_v {
-                            min_v = v;
-                            min_c = c as u32;
-                        }
-                    }
-                    if min_v < *best_d {
-                        *best_d = min_v.max(0.0);
-                        *best_idx = j_off as u32 + min_c;
-                    }
-                });
-
-            j += batch_n_y;
+/// The nearest of the centroids `y` to each row of `x`, on the calling thread.
+fn nearest_of_rows(
+    x: &[f32],
+    y: &[f32],
+    d: usize,
+    norms_x: &[f32],
+    norms_y: &[f32],
+    knn: &mut [u32],
+    distances: &mut [f32],
+    products: &mut Vec<f32>,
+) {
+    distances.fill(f32::MAX);
+    knn.fill(0);
+    for (batch, (y, norms_y)) in centroid_batches(y, norms_y, d).enumerate() {
+        let rows = row_products(x, y, d, d, products).zip(norms_x);
+        for ((row, &norm_x), (best_idx, best_d)) in
+            rows.zip(knn.iter_mut().zip(distances.iter_mut()))
+        {
+            let mut min_v = f32::MAX;
+            let mut min_c = 0;
+            for (c, (product, &norm_y)) in row.iter().zip(norms_y).enumerate() {
+                let v = -2.0 * product + norm_x + norm_y;
+                if v < min_v {
+                    min_v = v;
+                    min_c = c;
+                }
+            }
+            if min_v < *best_d {
+                *best_d = min_v.max(0.0);
+                *best_idx = (batch * Y_BATCH_SIZE + min_c) as u32;
+            }
         }
-        i += batch_n_x;
     }
+}
+
+/// The centroids `y` and their norms, [`Y_BATCH_SIZE`] at a time.
+fn centroid_batches<'a>(
+    y: &'a [f32],
+    norms_y: &'a [f32],
+    d: usize,
+) -> impl Iterator<Item = (&'a [f32], &'a [f32])> {
+    y.chunks(Y_BATCH_SIZE * d).zip(norms_y.chunks(Y_BATCH_SIZE))
+}
+
+/// The dot products of every row of `x` with every row of `y` over their leading
+/// `effective_d` dimensions, a row of `x` at a time. `products` is scratch.
+fn row_products<'a>(
+    x: &[f32],
+    y: &[f32],
+    d: usize,
+    effective_d: usize,
+    products: &'a mut Vec<f32>,
+) -> std::slice::ChunksExactMut<'a, f32> {
+    let (n_x, n_y) = (x.len() / d, y.len() / d);
+    // The product overwrites what it is given, so the scratch only ever grows.
+    if products.len() < n_x * n_y {
+        products.resize(n_x * n_y, 0.0);
+    }
+    let products = &mut products[..n_x * n_y];
+    crate::gemm::sgemm_ld(
+        false,
+        true,
+        n_x,
+        effective_d,
+        n_y,
+        x,
+        d,
+        y,
+        d,
+        products,
+        n_y,
+    );
+    products.chunks_exact_mut(n_y)
 }
 
 /// k-nearest neighbours brute-force via batched SGEMM.
@@ -742,7 +778,7 @@ pub fn find_k_nearest_neighbors(
 /// GEMM + ADSampling/PDX pruning. `norms_x_partial` and `norms_y_partial` are
 /// squared L2 norms restricted to the first `partial_d` dimensions.
 /// `out_knn` / `out_distances` come in seeded from the previous iteration and
-/// are refined in place.
+/// are refined in place. Tasks are as in [`find_nearest_neighbor`].
 pub fn find_nearest_neighbor_with_pruning(
     x: &[f32],
     y: &[f32],
@@ -758,95 +794,54 @@ pub fn find_nearest_neighbor_with_pruning(
     pruner: &ADSamplingPruner,
     partial_d: usize,
     out_not_pruned_counts: &mut [usize],
-    buf: &mut Vec<f32>,
     exec: Exec,
 ) {
-    ensure_buf(buf, n_x, n_y);
-
-    let mut i = 0;
-    while i < n_x {
-        let batch_n_x = X_BATCH_SIZE.min(n_x - i);
-        let batch_x_p = &x[i * d..(i + batch_n_x) * d];
-
-        let mut j = 0;
-        while j < n_y {
-            let batch_n_y = Y_BATCH_SIZE.min(n_y - j);
-            let batch_y_p = &y[j * d..(j + batch_n_y) * d];
-
-            blas_dot_products(
-                batch_x_p,
-                batch_y_p,
-                batch_n_x,
-                batch_n_y,
-                d,
-                partial_d,
-                &mut buf[..batch_n_x * batch_n_y],
-                batch_n_y,
-                exec,
-            );
-
-            let i_base = i;
-            let j_base = j;
-            let bn_y = batch_n_y;
-            let nx = norms_x_partial;
-            let ny = norms_y_partial;
-
-            let buf_slice = &mut buf[..batch_n_x * bn_y];
-            let knn_window = &mut out_knn[i_base..i_base + batch_n_x];
-            let dist_window = &mut out_distances[i_base..i_base + batch_n_x];
-            let npc_window = &mut out_not_pruned_counts[i_base..i_base + batch_n_x];
-
-            exec.chunks_mut(buf_slice, bn_y)
-                .zip_iter_mut(knn_window)
-                .zip_iter_mut(dist_window)
-                .zip_iter_mut(npc_window)
-                .enumerate()
-                // Reuse one `positions` scratch buffer per worker thread instead
-                // of allocating a Vec per row; top1_partial_search clears it.
-                .for_each_init(
-                    || Vec::<u32>::with_capacity(bn_y),
-                    |positions, (r, (((row, knn), dist), npc))| {
-                        let i_idx = i_base + r;
-                        let norm_x_i = nx[i_idx];
-                        // Convert raw dot products to partial L2 distances. Iterate
-                        // over zipped slices (no bounds checks, no aliasing) so the
-                        // autovectorizer emits a SIMD FMA loop — the Rust equivalent
-                        // of the C++ `SKM_VECTORIZE_LOOP` conversion pass.
-                        for (rv, &ny_c) in row.iter_mut().zip(&ny[j_base..j_base + bn_y]) {
-                            *rv = norm_x_i + ny_c - 2.0 * *rv;
+    let (y, norms_y_partial) = (&y[..n_y * d], &norms_y_partial[..n_y]);
+    exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
+        .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
+        .zip_chunks_mut(&mut out_not_pruned_counts[..n_x], MINI_BATCH_SIZE)
+        .enumerate()
+        .for_each_init(
+            || (Vec::new(), Vec::new()),
+            |(products, positions), (mb, ((knn, distances), not_pruned))| {
+                let first = mb * MINI_BATCH_SIZE;
+                let x = &x[first * d..(first + knn.len()) * d];
+                let norms_x = &norms_x_partial[first..first + knn.len()];
+                // Distances to the centroids the rows come in assigned to.
+                let rows = x.chunks_exact(d);
+                for ((row, &centroid), distance) in rows.zip(&*knn).zip(distances.iter_mut()) {
+                    *distance = l2_squared(&y[centroid as usize * d..][..d], row);
+                }
+                let batches = centroid_batches(y, norms_y_partial, d);
+                for (batch, (batch_y, norms_y)) in batches.enumerate() {
+                    let products = row_products(x, batch_y, d, partial_d, products);
+                    for (r, row) in products.enumerate() {
+                        // Iterate over zipped slices (no bounds checks, no
+                        // aliasing) so that the conversion to partial distances
+                        // vectorizes.
+                        for (value, &norm_y) in row.iter_mut().zip(norms_y) {
+                            *value = norms_x[r] + norm_y - 2.0 * *value;
                         }
-                        let data_p = &x[i_idx * d..i_idx * d + d];
-                        let prev_assignment = *knn;
-                        let dist_to_prev = if j_base == 0 {
-                            let other_start = prev_assignment as usize * d;
-                            l2_squared(&y[other_start..other_start + d], data_p)
-                        } else {
-                            *dist
-                        };
-
-                        let (assignment, local_not_pruned) = top1_partial_search(
+                        let (nearest, count) = top1_partial_search(
                             pruner,
-                            data_p,
-                            batch_y_p,
-                            bn_y,
+                            &x[r * d..][..d],
+                            batch_y,
+                            norms_y.len(),
                             d,
                             vertical_d,
                             horizontal_d,
                             row,
                             partial_d,
-                            prev_assignment,
-                            dist_to_prev,
-                            j_base as u32,
+                            knn[r],
+                            distances[r],
+                            (batch * Y_BATCH_SIZE) as u32,
                             positions,
                         );
-                        *npc += local_not_pruned;
-                        *knn = assignment.index;
-                        *dist = assignment.distance.max(0.0);
-                    },
-                );
-
-            j += batch_n_y;
-        }
-        i += batch_n_x;
-    }
+                        not_pruned[r] += count;
+                        knn[r] = nearest.index;
+                        distances[r] = nearest.distance.max(0.0);
+                    }
+                }
+            },
+        );
 }
