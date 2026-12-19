@@ -6,20 +6,17 @@ use crate::matrix::{Matrix, MatrixMut, Vectors};
 
 /// One contiguous `n × d` sample from [`Dataset::contiguous`].
 pub enum Contiguous<'a> {
-    /// Borrowed block. Training copies it.
+    /// Training copies it.
     Borrowed(Matrix<'a>),
-    /// Owned block. Training rotates [`Vectors::data`] in place.
-    Owned(&'a mut Vectors),
-    /// Lent block. Training rotates it in place.
-    Lent(MatrixMut<'a>),
+    /// Training rotates it in place, and what it holds afterwards is unspecified.
+    BorrowedMut(MatrixMut<'a>),
 }
 
 impl Contiguous<'_> {
     pub fn as_matrix(&self) -> Matrix<'_> {
         match self {
             Self::Borrowed(matrix) => *matrix,
-            Self::Owned(vectors) => vectors.as_matrix(),
-            Self::Lent(matrix) => matrix.as_matrix(),
+            Self::BorrowedMut(matrix) => matrix.as_matrix(),
         }
     }
 }
@@ -128,7 +125,7 @@ impl Dataset for Vectors {
     }
 
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
-        Some(Contiguous::Owned(self))
+        Some(Contiguous::BorrowedMut(self.as_matrix_mut()))
     }
 }
 
@@ -143,7 +140,7 @@ impl Dataset for MatrixMut<'_> {
     }
 
     fn contiguous(&mut self) -> Option<Contiguous<'_>> {
-        Some(Contiguous::Lent(self.reborrow()))
+        Some(Contiguous::BorrowedMut(self.reborrow()))
     }
 }
 
@@ -177,16 +174,15 @@ where
         if matrix.is_empty() {
             return;
         }
+        if buf.is_empty() && matrix.n() >= batch_rows {
+            f(matrix);
+            return;
+        }
 
         // Fill up what is held before a batch that stands by itself.
-        let missing = match buf.is_empty() && matrix.n() >= batch_rows {
-            true => 0,
-            false => (batch_rows - buf.len() / d).min(matrix.n()),
-        };
+        let missing = (batch_rows - buf.len() / d).min(matrix.n());
         let (packed, rest) = matrix.as_slice().split_at(missing * d);
-        if buf.is_empty() && !packed.is_empty() {
-            buf.reserve(batch_rows * d);
-        }
+        buf.reserve(batch_rows * d - buf.len());
         buf.extend_from_slice(packed);
         if buf.len() == batch_rows * d {
             f(Matrix::new(buf, batch_rows, d));

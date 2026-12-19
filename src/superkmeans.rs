@@ -705,31 +705,28 @@ impl SuperKMeans {
 
     /// Run `body` over the block's rows in the pruning domain.
     ///
-    /// A borrowed block is copied. An owned or lent block is rotated in place
-    /// and keeps whatever `body` leaves in it.
+    /// A borrowed block is copied. A mutable one is rotated in place and keeps
+    /// whatever `body` leaves in it.
     pub(crate) fn with_rotated<R>(
         &self,
         block: Contiguous<'_>,
         exec: Exec,
         body: impl FnOnce(&mut [f32]) -> R,
     ) -> R {
-        let rows = match block {
+        let rotate = self.rotates();
+        match block {
             Contiguous::Borrowed(matrix) => {
-                return body(&mut self.to_pruning_domain(
-                    matrix.as_slice(),
-                    matrix.n(),
-                    self.rotates(),
-                    exec,
-                ));
+                let rows = matrix.as_slice();
+                body(&mut self.to_pruning_domain(rows, matrix.n(), rotate, exec))
             }
-            Contiguous::Owned(vectors) => &mut vectors.data[..],
-            Contiguous::Lent(matrix) => matrix.into_slice(),
-        };
-        if self.rotates() {
-            let n = rows.len() / self.d;
-            self.pruner.rotate_in_place(rows, n, exec);
+            Contiguous::BorrowedMut(mut matrix) => {
+                let n = matrix.n();
+                if rotate {
+                    self.pruner.rotate_in_place(matrix.as_mut_slice(), n, exec);
+                }
+                body(matrix.as_mut_slice())
+            }
         }
-        body(rows)
     }
 
     /// Pruning-domain centroids as training returns them: unrotated when

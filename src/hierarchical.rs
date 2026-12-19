@@ -233,8 +233,9 @@ impl HierarchicalSuperKMeans {
 
     /// Cluster one contiguous sample into fine clusters.
     ///
-    /// A borrowed [`Matrix`] is left unchanged. An owned [`Vectors`](crate::Vectors)
-    /// or a lent [`MatrixMut`](crate::MatrixMut) is rotated in place.
+    /// A [`Matrix`] is left unchanged. A [`MatrixMut`](crate::MatrixMut) or
+    /// [`Vectors`](crate::Vectors) is rotated in place, and what it holds
+    /// afterwards is unspecified.
     ///
     /// # Panics
     ///
