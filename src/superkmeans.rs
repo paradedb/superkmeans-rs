@@ -494,8 +494,9 @@ impl SuperKMeans {
     /// # Panics
     ///
     /// Panics if `n_clusters` is zero, the sample has fewer rows than
-    /// `n_clusters`, a batch's dimensionality differs from the model, or two
-    /// streaming passes yield different row counts.
+    /// `n_clusters`, a batch's dimensionality differs from the model, or a
+    /// streaming pass yields another number of rows than [`Dataset::n_rows`] or
+    /// the first pass.
     pub fn train<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
@@ -504,7 +505,7 @@ impl SuperKMeans {
         assert!(n_clusters > 0, "n_clusters must be positive");
         let run = match data.contiguous() {
             Some(block) => self.compute(|exec| self.train_block(block, n_clusters, exec)),
-            None => self.train_stream(data, None, n_clusters, self.config.iters, self.rotates())?,
+            None => self.train_stream(data, n_clusters, self.config.iters, self.rotates())?,
         };
         Ok(self.compute(|exec| {
             let rotated_centroids = self
@@ -588,43 +589,42 @@ impl SuperKMeans {
     }
 
     /// Lloyd over a scan, one pass of `data` per iteration, seeded with a
-    /// reservoir sample. `rows` is how many the scan yields, when the caller
-    /// knows. `rotate` moves each batch into the pruning domain.
+    /// reservoir sample. `rotate` moves each batch into the pruning domain.
     pub(crate) fn train_stream<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
-        rows: Option<usize>,
         k: usize,
         iters: u32,
         rotate: bool,
     ) -> Result<Run<'_>, D::Error> {
-        let (n, sample) = self.starting_rows(data, rows, k)?;
-        expect_enough_rows(n, k);
+        let (n, sample) = self.starting_rows(data, k)?;
         let seeds = self.compute(|exec| self.to_pruning_domain(&sample, k, rotate, exec));
         let mut run = Run::new(self, k, n, iters, seeds);
         run.fit_stream(data, rotate)?;
         Ok(run)
     }
 
-    /// The number of rows `data` scans, and the `k` of them a run starts from.
+    /// The number of rows `data` scans, at least `k`, and the `k` of them a run
+    /// starts from.
     ///
     /// When the number is known, which rows they are follows from the seed, and
     /// a dataset that can read them by themselves saves the pass.
     fn starting_rows<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
-        rows: Option<usize>,
         k: usize,
     ) -> Result<(usize, Vec<f32>), D::Error> {
-        if let Some(n) = rows
-            && n >= k
-        {
+        // Positions are `u32`, so a longer scan picks its rows as it goes.
+        if let Some(n) = data.n_rows().filter(|&n| u32::try_from(n).is_ok()) {
+            expect_enough_rows(n, k);
             let mut sample = vec![0.0_f32; k * self.d];
             if data.read_rows(&self.reservoir_positions(n, k), &mut sample)? {
                 return Ok((n, sample));
             }
         }
-        self.reservoir_sample(data, k)
+        let (n, sample) = self.reservoir_sample(data, k)?;
+        expect_enough_rows(n, k);
+        Ok((n, sample))
     }
 
     /// The scan positions of the rows [`Self::reservoir_sample`] ends up with on
@@ -1131,7 +1131,7 @@ impl<'a> Run<'a> {
                 let n = batch.n();
                 assert!(
                     offset + n <= n_samples,
-                    "dataset yielded more rows than on its first pass ({n_samples})"
+                    "dataset yielded more rows than the {n_samples} expected"
                 );
                 let x: &[f32] = if rotate {
                     rotated.resize(n * d, 0.0);
@@ -1195,7 +1195,7 @@ impl<'a> Run<'a> {
         }
         assert_eq!(
             offset, n_samples,
-            "dataset yielded {offset} rows, but {n_samples} on its first pass"
+            "dataset yielded {offset} rows, expected {n_samples}"
         );
 
         let pruning = (!gemm_only).then(|| {

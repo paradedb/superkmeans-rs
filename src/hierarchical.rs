@@ -320,7 +320,7 @@ impl HierarchicalSuperKMeans {
     ///
     /// Takes one pass per meso iteration
     /// ([`HierarchicalSuperKMeansConfig::iters_meso`]), and one before them to
-    /// pick the starting centroids when [`Dataset::read_rows`] cannot; none when
+    /// pick the starting centroids unless [`Dataset::read_rows`] can; none when
     /// all `n` rows fit in one leaf. Feed each meso cluster's rows to
     /// [`Self::train_meso_cluster`] to finish the clustering.
     ///
@@ -330,8 +330,8 @@ impl HierarchicalSuperKMeans {
     ///
     /// # Panics
     ///
-    /// Panics if `n` is zero or exceeds `u32::MAX`, or if a pass yields other
-    /// than `n` rows.
+    /// Panics if `n` is zero or exceeds `u32::MAX`, or if `data` has other than
+    /// `n` rows.
     pub fn train_meso<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
@@ -339,6 +339,9 @@ impl HierarchicalSuperKMeans {
     ) -> Result<MesoPartition, D::Error> {
         assert!(n > 0, "n must be positive");
         assert!(u32::try_from(n).is_ok(), "n must fit in u32");
+        if let Some(n_rows) = data.n_rows() {
+            assert_eq!(n_rows, n, "dataset has {n_rows} rows, expected {n}");
+        }
 
         let k_meso = self.meso_clusters(n);
         if k_meso < 2 {
@@ -356,7 +359,7 @@ impl HierarchicalSuperKMeans {
         let rotate = self.skm.rotates() && self.skm.can_prune(k_meso);
         let run = self
             .skm
-            .train_stream(data, Some(n), k_meso, self.iters_meso, rotate)?;
+            .train_stream(data, k_meso, self.iters_meso, rotate)?;
         assert_eq!(run.n, n, "dataset yielded {} rows, expected {n}", run.n);
 
         let (mut offsets, rows) = group_by_assignment(&run.assignments, k_meso);

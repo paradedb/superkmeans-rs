@@ -8,7 +8,7 @@ use std::thread::ThreadId;
 
 use superkmeans::{
     Dataset, FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig, IterDataset,
-    Matrix, Parallelism, SuperKMeans, SuperKMeansConfig, make_blobs,
+    Matrix, Parallelism, SuperKMeans, SuperKMeansConfig, SuperKMeansIterationStats, make_blobs,
 };
 
 /// Mean squared distance from each row to the centroid it is assigned to.
@@ -211,6 +211,25 @@ impl Dataset for Counting<'_> {
     }
 }
 
+/// A [`Counting`] scan that also knows its size and reads rows by themselves.
+struct Picking<'a>(Counting<'a>);
+
+impl Dataset for Picking<'_> {
+    type Error = Infallible;
+
+    fn for_each_batch(&mut self, f: &mut (dyn FnMut(Matrix<'_>) + Send)) -> Result<(), Infallible> {
+        self.0.for_each_batch(f)
+    }
+
+    fn n_rows(&mut self) -> Option<usize> {
+        self.0.data.n_rows()
+    }
+
+    fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> Result<bool, Infallible> {
+        self.0.data.read_rows(rows, out)
+    }
+}
+
 #[test]
 fn meso_step_makes_one_pass_per_iteration_plus_one() {
     let (n, d) = (8_000usize, 16usize);
@@ -240,22 +259,43 @@ fn meso_step_makes_one_pass_per_iteration_plus_one() {
 /// A dataset that reads rows by themselves saves the pass that picks the starting
 /// centroids, and starts from the same ones.
 #[test]
-fn starting_rows_read_by_themselves_change_nothing() {
-    let (n, d) = (8_000usize, 16usize);
+fn starting_rows_read_by_themselves_save_a_pass_and_change_nothing() {
+    let (n, d, iters) = (8_000usize, 16usize, 4usize);
     let data = make_blobs(n, d, 10, true, 1.0, 10.0, 5);
-    let kmeans = HierarchicalSuperKMeans::with_config(d, leaf_config(50));
-    let mut scan = Counting {
+    let counting = || Counting {
         data: Matrix::new(&data, n, d),
         passes: 0,
     };
+    let sse = |stats: &[SuperKMeansIterationStats]| -> Vec<f64> {
+        stats.iter().map(|pass| pass.sse).collect()
+    };
+    let (mut scan, mut picking) = (counting(), Picking(counting()));
+
+    let mut cfg = HierarchicalSuperKMeansConfig {
+        iters_meso: iters as u32,
+        ..leaf_config(50)
+    };
+    cfg.base.early_termination = false;
+    let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
     let scanned = kmeans.train_meso(&mut scan, n).unwrap();
-    let picked = kmeans.train_meso(&mut Matrix::new(&data, n, d), n).unwrap();
+    let picked = kmeans.train_meso(&mut picking, n).unwrap();
+    assert_eq!((scan.passes, picking.0.passes), (iters + 1, iters));
     assert_eq!(picked.offsets, scanned.offsets);
     assert_eq!(picked.rows, scanned.rows);
-    let sse = |meso: &superkmeans::MesoPartition| -> Vec<f64> {
-        meso.stats.iter().map(|pass| pass.sse).collect()
+    assert_eq!(sse(&picked.stats), sse(&scanned.stats));
+
+    (scan.passes, picking.0.passes) = (0, 0);
+    let cfg = SuperKMeansConfig {
+        iters: iters as u32,
+        early_termination: false,
+        ..Default::default()
     };
-    assert_eq!(sse(&picked), sse(&scanned));
+    let kmeans = SuperKMeans::with_config(d, cfg);
+    let scanned = kmeans.train(&mut scan, 10).unwrap();
+    let picked = kmeans.train(&mut picking, 10).unwrap();
+    assert_eq!((scan.passes, picking.0.passes), (iters + 1, iters));
+    assert_eq!(picked.centroids, scanned.centroids);
+    assert_eq!(sse(&picked.iteration_stats), sse(&scanned.iteration_stats));
 }
 
 /// A source that has another thread run the step over each batch.
@@ -417,6 +457,27 @@ fn scan_errors_come_back_out_of_training() {
         hierarchical.train_meso(&mut scan, n).unwrap_err(),
         "read failed"
     );
+}
+
+/// A dataset that knows its size is checked before a row is read from it.
+#[test]
+#[should_panic(expected = "dataset has 4000 rows, expected 5000")]
+fn train_meso_rejects_a_row_count_the_dataset_contradicts() {
+    let (n, d) = (4_000usize, 16usize);
+    let data = make_blobs(n, d, 10, true, 1.0, 10.0, 9);
+    let kmeans = HierarchicalSuperKMeans::with_config(d, leaf_config(10));
+    let _ = kmeans.train_meso(&mut Matrix::new(&data, n, d), n + 1_000);
+}
+
+/// The starting rows are the first ones read, so they are where a wrong width
+/// shows up.
+#[test]
+#[should_panic(expected = "matrix dimensionality 16")]
+fn train_meso_rejects_rows_of_another_width() {
+    let (n, d) = (4_000usize, 16usize);
+    let data = make_blobs(n, d, 10, true, 1.0, 10.0, 9);
+    let kmeans = HierarchicalSuperKMeans::with_config(d / 2, leaf_config(10));
+    let _ = kmeans.train_meso(&mut Matrix::new(&data, n, d), n);
 }
 
 #[test]

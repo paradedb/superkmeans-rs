@@ -51,16 +51,41 @@ pub trait Dataset {
         None
     }
 
-    /// Copy the vectors at the scan positions `rows` into `out`, one after the
-    /// other, and return `true`. A source that can only scan returns `false`, and
-    /// its starting centroids take a pass of their own.
+    /// How many vectors a scan yields, when that is known without scanning.
     ///
-    /// The default copies them out of the [`Self::contiguous`] block.
+    /// The default is the size of the [`Self::contiguous`] block.
+    fn n_rows(&mut self) -> Option<usize> {
+        self.contiguous().map(|block| block.as_matrix().n())
+    }
+
+    /// Copy the vectors at the scan positions `rows` into `out` and return `true`,
+    /// or return `false` when the source can only scan.
+    ///
+    /// `rows` is in no particular order. `out` takes the vectors in the order of
+    /// `rows`, and is `rows.len() * d` long.
+    ///
+    /// Training picks its starting centroids this way when [`Self::n_rows`] is
+    /// known, and otherwise takes a pass of its own for them.
+    ///
+    /// The default copies out of the [`Self::contiguous`] block.
+    ///
+    /// # Panics
+    ///
+    /// The default panics if `out` has another length, or a position is past the
+    /// last row.
     fn read_rows(&mut self, rows: &[u32], out: &mut [f32]) -> Result<bool, Self::Error> {
         let Some(block) = self.contiguous() else {
             return Ok(false);
         };
         let matrix = block.as_matrix();
+        assert_eq!(
+            out.len(),
+            rows.len() * matrix.d(),
+            "{} rows of matrix dimensionality {} do not fill a buffer of {} values",
+            rows.len(),
+            matrix.d(),
+            out.len()
+        );
         for (&row, out) in rows.iter().zip(out.chunks_exact_mut(matrix.d())) {
             out.copy_from_slice(matrix.row(row as usize));
         }
@@ -253,6 +278,27 @@ mod tests {
         .unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen.concat(), data);
+    }
+
+    /// Positions come in the order of reservoir slots, and the vectors go out in it.
+    #[test]
+    fn rows_are_read_in_the_order_they_are_asked_for() {
+        let data: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let mut matrix = Matrix::new(&data, 4, 3);
+        let mut out = [0.0; 6];
+        assert_eq!(matrix.read_rows(&[3, 1], &mut out), Ok(true));
+        assert_eq!(out, [9.0, 10.0, 11.0, 3.0, 4.0, 5.0]);
+
+        let mut scan = IterDataset::new(matrix.chunks(2));
+        assert_eq!((matrix.n_rows(), scan.n_rows()), (Some(4), None));
+        assert_eq!(scan.read_rows(&[3, 1], &mut out), Ok(false));
+    }
+
+    #[test]
+    #[should_panic(expected = "matrix dimensionality 3")]
+    fn rows_are_not_read_into_a_buffer_of_another_width() {
+        let data = [0.0; 12];
+        let _ = Matrix::new(&data, 4, 3).read_rows(&[1, 0], &mut [0.0; 8]);
     }
 
     #[test]
