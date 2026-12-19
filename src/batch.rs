@@ -778,7 +778,8 @@ pub fn find_k_nearest_neighbors(
 /// GEMM + ADSampling/PDX pruning. `norms_x_partial` and `norms_y_partial` are
 /// squared L2 norms restricted to the first `partial_d` dimensions.
 /// `out_knn` / `out_distances` come in seeded from the previous iteration and
-/// are refined in place. Tasks are as in [`find_nearest_neighbor`].
+/// are refined in place; with no centroids they stay as they are. Tasks are as in
+/// [`find_nearest_neighbor`].
 pub fn find_nearest_neighbor_with_pruning(
     x: &[f32],
     y: &[f32],
@@ -796,6 +797,9 @@ pub fn find_nearest_neighbor_with_pruning(
     out_not_pruned_counts: &mut [usize],
     exec: Exec,
 ) {
+    if n_y == 0 {
+        return;
+    }
     let (y, norms_y_partial) = (&y[..n_y * d], &norms_y_partial[..n_y]);
     exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
         .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
@@ -844,4 +848,36 @@ pub fn find_nearest_neighbor_with_pruning(
                 }
             },
         );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search over no centroids finds nothing and leaves what it refines as it is.
+    #[test]
+    fn no_centroids_leave_the_outputs_as_they_are() {
+        let (n, d) = (3, 128);
+        let x = vec![1.0; n * d];
+        let pruner = ADSamplingPruner::new(d, 1.5, 42);
+        let (mut knn, mut distances, mut kept) = ([5; 3], [7.0; 3], [0; 3]);
+        find_nearest_neighbor_with_pruning(
+            &x,
+            &[],
+            n,
+            0,
+            d,
+            64,
+            64,
+            &[1.0; 3],
+            &[],
+            &mut knn,
+            &mut distances,
+            &pruner,
+            16,
+            &mut kept,
+            Exec::Sequential,
+        );
+        assert_eq!((knn, distances), ([5; 3], [7.0; 3]));
+    }
 }
