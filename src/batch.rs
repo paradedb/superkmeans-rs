@@ -10,7 +10,7 @@ use crate::common::{MINI_BATCH_SIZE, X_BATCH_SIZE, Y_BATCH_SIZE};
 use crate::distance::{dot, l2_squared};
 use crate::parallelism::Exec;
 use crate::pdxearch::top1_partial_search;
-use crate::utils::squared_norms_partial_sequential;
+use crate::utils::squared_norms_partial_into;
 
 /// Compute `out[i * ldc + j] = dot(x[i, :effective_d], y[j, :effective_d])`; `ldc` is the
 /// row stride of `out`, at least `batch_n_y`.
@@ -571,24 +571,26 @@ pub fn find_nearest_neighbor(
     out_distances: &mut [f32],
     exec: Exec,
 ) {
-    let (y, norms_y) = (&y[..n_y * d], &norms_y[..n_y]);
-    exec.chunks_mut(&mut out_knn[..n_x], MINI_BATCH_SIZE)
-        .zip_chunks_mut(&mut out_distances[..n_x], MINI_BATCH_SIZE)
-        .enumerate()
-        .for_each_init(Vec::new, |products, (mb, (knn, distances))| {
-            let first = mb * MINI_BATCH_SIZE;
-            let x = &x[first * d..(first + knn.len()) * d];
-            let norms_x = &norms_x[first..first + knn.len()];
-            nearest_of_rows(x, y, d, norms_x, norms_y, knn, distances, products);
-        });
+    nearest_by_mini_batch(
+        &x[..n_x * d],
+        &y[..n_y * d],
+        d,
+        Some(&norms_x[..n_x]),
+        &norms_y[..n_y],
+        &mut out_knn[..n_x],
+        &mut out_distances[..n_x],
+        exec,
+    );
 }
 
-/// [`find_nearest_neighbor`] for rows seen once, whose norms each task takes as
-/// it gets to them.
-pub(crate) fn find_nearest_neighbor_of_new_rows(
+/// [`find_nearest_neighbor`] with the counts taken from the slices. Without
+/// `norms_x`, each task takes the norms of its rows as it gets to them, which
+/// suits rows seen once.
+pub(crate) fn nearest_by_mini_batch(
     x: &[f32],
     y: &[f32],
     d: usize,
+    norms_x: Option<&[f32]>,
     norms_y: &[f32],
     out_knn: &mut [u32],
     out_distances: &mut [f32],
@@ -598,10 +600,17 @@ pub(crate) fn find_nearest_neighbor_of_new_rows(
         .zip_chunks_mut(out_distances, MINI_BATCH_SIZE)
         .enumerate()
         .for_each_init(Vec::new, |products, (mb, (knn, distances))| {
-            let first = mb * MINI_BATCH_SIZE;
-            let x = &x[first * d..(first + knn.len()) * d];
-            let norms_x = squared_norms_partial_sequential(x, knn.len(), d, d);
-            nearest_of_rows(x, y, d, &norms_x, norms_y, knn, distances, products);
+            let (first, n) = (mb * MINI_BATCH_SIZE, knn.len());
+            let x = &x[first * d..(first + n) * d];
+            let mut own_norms = [0.0_f32; MINI_BATCH_SIZE];
+            let norms_x = match norms_x {
+                Some(norms_x) => &norms_x[first..first + n],
+                None => {
+                    squared_norms_partial_into(x, d, d, &mut own_norms[..n]);
+                    &own_norms[..n]
+                }
+            };
+            nearest_of_rows(x, y, d, norms_x, norms_y, knn, distances, products);
         });
 }
 
@@ -879,5 +888,26 @@ mod tests {
             Exec::Sequential,
         );
         assert_eq!((knn, distances), ([5; 3], [7.0; 3]));
+    }
+
+    /// Rows past the last whole mini-batch included.
+    #[test]
+    fn norms_taken_on_the_way_find_the_same_neighbors() {
+        let (n, d, k) = (2 * MINI_BATCH_SIZE + 17, 12, 30);
+        let rows = crate::make_blobs(n + k, d, k, true, 1.0, 10.0, 3);
+        let (x, y) = rows.split_at(n * d);
+        let norms = |rows: &[f32]| {
+            let mut norms = vec![0.0; rows.len() / d];
+            squared_norms_partial_into(rows, d, d, &mut norms);
+            norms
+        };
+        let (norms_x, norms_y) = (norms(x), norms(y));
+        let nearest = |norms_x: Option<&[f32]>| {
+            let (mut knn, mut distances) = (vec![0; n], vec![0.0; n]);
+            let exec = Exec::Sequential;
+            nearest_by_mini_batch(x, y, d, norms_x, &norms_y, &mut knn, &mut distances, exec);
+            (knn, distances)
+        };
+        assert_eq!(nearest(None), nearest(Some(&norms_x)));
     }
 }

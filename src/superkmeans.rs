@@ -1144,11 +1144,11 @@ impl<'a> Run<'a> {
                 distances.resize(n, 0.0);
 
                 if gemm_only {
-                    let centroids = &prev_centroids[..n_clusters * d];
-                    batch::find_nearest_neighbor_of_new_rows(
+                    batch::nearest_by_mini_batch(
                         x,
-                        centroids,
+                        prev_centroids,
                         d,
+                        None,
                         centroid_norms,
                         knn,
                         distances,
