@@ -1113,7 +1113,7 @@ impl<'a> Run<'a> {
         });
 
         let mut offset = 0usize;
-        let mut sse = GroupedSum::default();
+        let mut sse = 0.0_f64;
         let mut not_pruned = 0.0_f64;
         {
             let pruner = &skm.pruner;
@@ -1181,7 +1181,8 @@ impl<'a> Run<'a> {
                     not_pruned += not_pruned_counts.iter().map(|&v| v as f64).sum::<f64>();
                 }
 
-                sse.add(distances);
+                // In scan order, so that the total does not depend on the batches.
+                sse = distances.iter().fold(sse, |sum, &dist| sum + dist as f64);
                 accumulate_rows_by_assignment(x, knn, sums, cluster_sizes, d, exec);
                 offset += n;
             };
@@ -1221,7 +1222,7 @@ impl<'a> Run<'a> {
             );
             (revived, shift)
         });
-        self.push_iteration_stats(sse.total(), shift, empty_revived, small_revived, pruning);
+        self.push_iteration_stats(sse, shift, empty_revived, small_revived, pruning);
         Ok(())
     }
 
@@ -1461,35 +1462,6 @@ struct RowScratch {
     not_pruned_counts: Vec<usize>,
 }
 
-/// The sum of a pass's distances, taken [`X_BATCH_SIZE`] at a time from the
-/// start of the scan, so that it does not depend on how the scan is batched.
-#[derive(Default)]
-struct GroupedSum {
-    groups: f64,
-    /// The sum of the distances since the last full group, and how many.
-    group: f64,
-    len: usize,
-}
-
-impl GroupedSum {
-    fn add(&mut self, mut distances: &[f32]) {
-        while !distances.is_empty() {
-            let (head, tail) = distances.split_at(distances.len().min(X_BATCH_SIZE - self.len));
-            self.group = head.iter().fold(self.group, |sum, &dist| sum + dist as f64);
-            self.len += head.len();
-            if self.len == X_BATCH_SIZE {
-                self.groups += std::mem::take(&mut self.group);
-                self.len = 0;
-            }
-            distances = tail;
-        }
-    }
-
-    fn total(&self) -> f64 {
-        self.groups + self.group
-    }
-}
-
 /// Buffers reused across the work batches of every streaming pass; each is
 /// sized for one work batch, not for the dataset.
 #[derive(Default)]
@@ -1602,6 +1574,32 @@ mod tests {
             },
         );
         assert!(!blas.can_prune(1_000));
+    }
+
+    /// More rows than one work batch, so that a scan's total is added up over
+    /// several, and of scales far enough apart that every addition rounds.
+    #[test]
+    fn a_scan_totals_the_sse_of_the_same_rows_in_memory() {
+        let (n, d, k) = (X_BATCH_SIZE + 5_000, 4, 8);
+        let mut data = crate::make_blobs(n, d, k, true, 1.0, 10.0, 5);
+        for (i, row) in data.chunks_exact_mut(d).enumerate() {
+            let scale = 10.0_f32.powi(i as i32 % 7 - 3);
+            row.iter_mut().for_each(|v| *v *= scale);
+        }
+        let kmeans = SuperKMeans::new(d);
+        let seeds = data[..k * d].to_vec();
+        let sse = |run: Run<'_>| -> Vec<f64> { run.stats.iter().map(|pass| pass.sse).collect() };
+
+        let mut block = Run::new(&kmeans, k, n, 3, seeds.clone());
+        let norms = squared_norms(&data, n, d, Exec::Sequential);
+        block.fit_rows(&data, norms, Exec::Sequential);
+        let block = sse(block);
+        for batch_rows in [1_000, n] {
+            let mut scan = Run::new(&kmeans, k, n, 3, seeds.clone());
+            let mut data = crate::IterDataset::new(Matrix::new(&data, n, d).chunks(batch_rows));
+            scan.fit_stream(&mut data, false).unwrap();
+            assert_eq!(sse(scan), block, "batches of {batch_rows}");
+        }
     }
 
     fn stops_early(passes: Vec<SuperKMeansIterationStats>) -> bool {
