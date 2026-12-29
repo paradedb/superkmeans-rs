@@ -87,48 +87,19 @@ impl ADSamplingPruner {
             });
     }
 
-    /// In-place `rotate`: rewrites `data` block-by-block through a bounded
-    /// scratch buffer instead of a second full-size allocation.
+    /// In-place `rotate`: each mini-batch of rows is rotated into a buffer of its
+    /// task and copied back, so beside `data` only a mini-batch per thread is held.
     pub fn rotate_in_place(&self, data: &mut [f32], n: usize, exec: Exec) {
-        self.rotate_in_place_blocked(data, n, 8 << 20, exec);
-    }
-
-    fn rotate_in_place_blocked(
-        &self,
-        data: &mut [f32],
-        n: usize,
-        scratch_bytes: usize,
-        exec: Exec,
-    ) {
         let d = self.num_dimensions;
         debug_assert!(data.len() >= n * d);
         let matrix = self.matrix();
-        let block_rows = (scratch_bytes / (d * 4)).clamp(1, n.max(1));
-        let mini_rows = MINI_BATCH_SIZE.min(block_rows).max(1);
-        let mut scratch = vec![0.0_f32; block_rows * d];
-        for chunk in data[..n * d].chunks_mut(block_rows * d) {
-            let rows = chunk.len() / d;
-            exec.chunks_mut(&mut scratch[..rows * d], mini_rows * d)
-                .enumerate()
-                .for_each(|(mb, scratch_sub)| {
-                    let r = mb * mini_rows;
-                    let sub_rows = scratch_sub.len() / d;
-                    gemm::sgemm_ld(
-                        false,
-                        true,
-                        sub_rows,
-                        d,
-                        d,
-                        &chunk[r * d..(r + sub_rows) * d],
-                        d,
-                        matrix,
-                        d,
-                        scratch_sub,
-                        d,
-                    );
-                });
-            chunk.copy_from_slice(&scratch[..rows * d]);
-        }
+        exec.chunks_mut(&mut data[..n * d], MINI_BATCH_SIZE * d)
+            .for_each_init(Vec::new, |rotated, chunk| {
+                let rows = chunk.len() / d;
+                rotated.resize(chunk.len(), 0.0_f32);
+                gemm::sgemm_ld(false, true, rows, d, d, chunk, d, matrix, d, rotated, d);
+                chunk.copy_from_slice(rotated);
+            });
     }
 
     /// out = rotated * matrix   (inverse of `rotate` for orthonormal matrix).
@@ -169,39 +140,42 @@ fn random_orthonormal_matrix(d: usize, seed: u64) -> Vec<f32> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let normal = Normal::new(0.0_f32, 1.0).unwrap();
 
-    // Column-major working storage: a[c][r] is element (r, c).
-    let mut a: Vec<Vec<f32>> = (0..d)
-        .map(|_| (0..d).map(|_| normal.sample(&mut rng)).collect())
-        .collect();
+    // `a[r * d + c]` is element (r, c), and `q[c * d + r]` is: each update below
+    // walks whole rows of one and whole columns of the other, so that its inner
+    // loops run over independent sums. Every sum still adds its terms in the
+    // order of the reflector's entries.
+    let mut a = vec![0.0_f32; d * d];
+    for c in 0..d {
+        for r in 0..d {
+            a[r * d + c] = normal.sample(&mut rng);
+        }
+    }
+    let mut q = vec![0.0_f32; d * d];
+    for c in 0..d {
+        q[c * d + c] = 1.0;
+    }
 
-    let mut q: Vec<Vec<f32>> = (0..d)
-        .map(|c| {
-            let mut col = vec![0.0_f32; d];
-            col[c] = 1.0;
-            col
-        })
-        .collect();
-
+    let mut v = vec![0.0_f32; d];
+    let mut sums = vec![0.0_f32; d];
     for j in 0..d {
         // Reflector for the sub-column A[j..d, j].
         let mut norm_sq = 0.0_f32;
         for i in j..d {
-            norm_sq += a[j][i] * a[j][i];
+            norm_sq += a[i * d + j] * a[i * d + j];
         }
         let norm = norm_sq.sqrt();
         if norm < 1.0e-12 {
             continue;
         }
-        let alpha = if a[j][j] >= 0.0 { -norm } else { norm };
+        let alpha = if a[j * d + j] >= 0.0 { -norm } else { norm };
 
-        let m = d - j;
-        let mut v = vec![0.0_f32; m];
-        v[0] = a[j][j] - alpha;
-        for i in 1..m {
-            v[i] = a[j][i + j];
+        let v = &mut v[..d - j];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v = a[(i + j) * d + j];
         }
+        v[0] -= alpha;
         let mut v_norm_sq = 0.0_f32;
-        for &vi in &v {
+        for &vi in v.iter() {
             v_norm_sq += vi * vi;
         }
         if v_norm_sq < 1.0e-30 {
@@ -210,37 +184,46 @@ fn random_orthonormal_matrix(d: usize, seed: u64) -> Vec<f32> {
         let inv = 2.0 / v_norm_sq;
 
         // A := H A  (H acts on rows j..d).
-        for c in j..d {
-            let mut dot = 0.0_f32;
-            for i in 0..m {
-                dot += v[i] * a[c][i + j];
-            }
-            let scale = inv * dot;
-            for i in 0..m {
-                a[c][i + j] -= scale * v[i];
-            }
-        }
-
+        reflect(&mut a[j * d..], d, j..d, v, inv, &mut sums);
         // Q := Q H  (H acts on cols j..d, all rows).
-        for r in 0..d {
-            let mut dot = 0.0_f32;
-            for i in 0..m {
-                dot += q[j + i][r] * v[i];
-            }
-            let scale = inv * dot;
-            for i in 0..m {
-                q[j + i][r] -= scale * v[i];
-            }
-        }
+        reflect(&mut q[j * d..], d, 0..d, v, inv, &mut sums);
     }
 
     let mut out = vec![0.0_f32; d * d];
     for c in 0..d {
         for r in 0..d {
-            out[r * d + c] = q[c][r];
+            out[r * d + c] = q[c * d + r];
         }
     }
     out
+}
+
+/// Applies the reflector `v`, with `inv = 2 / |v|^2`, to the entries `at` of the
+/// `v.len()` lines of `stride` values in `lines`: entry by entry, the sum over the
+/// lines of `v[i] * line[i]`, then that much of `v` off each line.
+fn reflect(
+    lines: &mut [f32],
+    stride: usize,
+    at: std::ops::Range<usize>,
+    v: &[f32],
+    inv: f32,
+    sums: &mut [f32],
+) {
+    let sums = &mut sums[at.clone()];
+    sums.fill(0.0);
+    for (line, &v) in lines.chunks_exact(stride).zip(v) {
+        for (sum, x) in sums.iter_mut().zip(&line[at.clone()]) {
+            *sum += v * x;
+        }
+    }
+    for sum in sums.iter_mut() {
+        *sum *= inv;
+    }
+    for (line, &v) in lines.chunks_exact_mut(stride).zip(v) {
+        for (x, scale) in line[at.clone()].iter_mut().zip(&*sums) {
+            *x -= scale * v;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -314,24 +297,16 @@ mod tests {
     #[test]
     fn rotate_in_place_matches_rotate() {
         let d = 64;
-        let n = 100;
+        // Whole mini-batches and part of one.
+        let n = 2 * MINI_BATCH_SIZE + 100;
         let pruner = ADSamplingPruner::new(d, 2.1, 42);
         let original = generate_random_vectors(n, d, -1.0, 1.0, 7);
         let mut expected = vec![0.0_f32; n * d];
         pruner.rotate(&original, &mut expected, n, Exec::Sequential);
 
-        // Small scratch forces multiple blocks (8 rows per block).
         let mut in_place = original.clone();
-        pruner.rotate_in_place_blocked(&mut in_place, n, 8 * d * 4, Exec::Sequential);
-        for i in 0..n * d {
-            let e = (expected[i] - in_place[i]).abs();
-            assert!(e < 1e-5, "mismatch at {i}: {e}");
-        }
-
-        // Default scratch (single block at this size).
-        let mut single_block = original.clone();
-        pruner.rotate_in_place(&mut single_block, n, Exec::Sequential);
-        assert_eq!(single_block, expected);
+        pruner.rotate_in_place(&mut in_place, n, Exec::Sequential);
+        assert_eq!(in_place, expected);
     }
 
     #[test]
@@ -456,6 +431,25 @@ mod tests {
             any_diff,
             "different seeds should produce different rotations"
         );
+    }
+
+    /// Reflecting whole lines at a time gives, to the bit, what reflecting one
+    /// column at a time gives.
+    #[test]
+    fn reflections_are_exact_per_column() {
+        let (d, m) = (9usize, 6usize);
+        let lines = generate_random_vectors(m, d, -1.0, 1.0, 3);
+        let v = generate_random_vectors(1, m, -1.0, 1.0, 5);
+        let inv = 0.7;
+        let mut reflected = lines.clone();
+        reflect(&mut reflected, d, 2..d, &v, inv, &mut vec![9.0; d]);
+        for c in 0..d {
+            let dot = (0..m).fold(0.0_f32, |dot, i| dot + v[i] * lines[i * d + c]);
+            let scale = if c < 2 { 0.0 } else { inv * dot };
+            for i in 0..m {
+                assert_eq!(reflected[i * d + c], lines[i * d + c] - scale * v[i]);
+            }
+        }
     }
 
     #[test]

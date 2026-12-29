@@ -481,7 +481,6 @@ fn soar_primaries_equal_find_nearest_neighbor() {
         &norms_y,
         &mut nearest,
         &mut distances,
-        &mut buf,
         Exec::Sequential,
     );
     let mut primary = vec![0_u32; n];
@@ -605,7 +604,6 @@ fn soar_crosses_tile_boundaries() {
         &norms_y,
         &mut nearest,
         &mut distances,
-        &mut buf,
         Exec::Sequential,
     );
     let mut primary = vec![0_u32; n];

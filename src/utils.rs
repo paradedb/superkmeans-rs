@@ -182,14 +182,24 @@ pub fn squared_norms_partial_sequential(
     d: usize,
     partial_d: usize,
 ) -> Vec<f32> {
-    debug_assert!(vectors.len() >= n_vectors * d);
-    let dims = partial_d.min(d);
     let mut norms = vec![0.0_f32; n_vectors];
-    vectors
-        .chunks_exact(d)
-        .zip(norms.iter_mut())
-        .for_each(|(vector, norm)| *norm = squared_norm(&vector[..dims]));
+    squared_norms_partial_into(vectors, d, partial_d, &mut norms);
     norms
+}
+
+/// [`squared_norms_partial_sequential`] of the first `norms.len()` vectors, into
+/// `norms`.
+pub(crate) fn squared_norms_partial_into(
+    vectors: &[f32],
+    d: usize,
+    partial_d: usize,
+    norms: &mut [f32],
+) {
+    debug_assert!(vectors.len() >= norms.len() * d);
+    let dims = partial_d.min(d);
+    for (vector, norm) in vectors.chunks_exact(d).zip(norms) {
+        *norm = squared_norm(&vector[..dims]);
+    }
 }
 
 /// One rayon work item per vector [`squared_norms_partial`].

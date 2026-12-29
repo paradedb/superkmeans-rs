@@ -12,6 +12,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use rayon::iter::MaxLen;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -160,6 +161,19 @@ impl Exec {
         match self {
             Self::Sequential => Loop::Sequential(slice.iter_mut()),
             Self::Parallel => Loop::Parallel(slice.par_iter_mut()),
+        }
+    }
+
+    /// A loop over the elements of `slice`, each a Rayon task of its own: for
+    /// elements that take long enough, and differ enough in how long, that no
+    /// thread should be handed several at once.
+    pub(crate) fn tasks<T: Send>(
+        self,
+        slice: &mut [T],
+    ) -> Loop<std::slice::IterMut<'_, T>, MaxLen<rayon::slice::IterMut<'_, T>>> {
+        match self {
+            Self::Sequential => Loop::Sequential(slice.iter_mut()),
+            Self::Parallel => Loop::Parallel(slice.par_iter_mut().with_max_len(1)),
         }
     }
 }

@@ -134,6 +134,68 @@ impl PartialEq for Matrix<'_> {
 
 impl Eq for Matrix<'_> {}
 
+/// A mutable row-major `n × d` view over a contiguous `[f32]` buffer, the
+/// counterpart of [`Matrix`].
+#[derive(Debug)]
+pub struct MatrixMut<'a> {
+    data: &'a mut [f32],
+    d: usize,
+}
+
+impl<'a> MatrixMut<'a> {
+    /// View `data` as an `n × d` row-major matrix.
+    ///
+    /// # Panics
+    ///
+    /// As [`Matrix::new`].
+    pub fn new(data: &'a mut [f32], n: usize, d: usize) -> Self {
+        let _ = Matrix::new(data, n, d);
+        Self { data, d }
+    }
+
+    /// Number of vectors (rows).
+    #[inline]
+    pub fn n(&self) -> usize {
+        self.data.len() / self.d
+    }
+
+    /// Vector dimensionality (columns).
+    #[inline]
+    pub fn d(&self) -> usize {
+        self.d
+    }
+
+    /// True when the view contains no vectors.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Contiguous row-major storage, length `n * d`.
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        self.data
+    }
+
+    /// Contiguous row-major storage, length `n * d`.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        self.data
+    }
+
+    pub fn as_matrix(&self) -> Matrix<'_> {
+        Matrix::new(self.data, self.n(), self.d)
+    }
+
+    /// The same block, borrowed from this one.
+    pub(crate) fn reborrow(&mut self) -> MatrixMut<'_> {
+        MatrixMut {
+            data: self.data,
+            d: self.d,
+        }
+    }
+}
+
 /// Iterator of [`Matrix`] row-chunks produced by [`Matrix::chunks`].
 ///
 /// [`Clone`], so an [`IterDataset`](crate::IterDataset) can replay each chunk.
@@ -200,6 +262,11 @@ impl Vectors {
     pub fn as_matrix(&self) -> Matrix<'_> {
         Matrix::new(&self.data, self.n(), self.d)
     }
+
+    pub fn as_matrix_mut(&mut self) -> MatrixMut<'_> {
+        let n = self.n();
+        MatrixMut::new(&mut self.data, n, self.d)
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +308,16 @@ mod tests {
         let m = Matrix::new(data, 0, 4);
         assert!(m.is_empty());
         assert_eq!(m.chunks(8).count(), 0);
+    }
+
+    #[test]
+    fn a_mutable_view_writes_through_to_its_buffer() {
+        let mut vectors = Vectors::new(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3);
+        let mut view = vectors.as_matrix_mut();
+        assert_eq!((view.n(), view.d(), view.is_empty()), (2, 3, false));
+        view.as_mut_slice()[3..].fill(9.0);
+        assert_eq!(view.as_slice(), view.as_matrix().as_slice());
+        assert_eq!(vectors.as_slice(), &[1.0, 2.0, 3.0, 9.0, 9.0, 9.0]);
     }
 
     #[test]

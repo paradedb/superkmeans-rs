@@ -49,7 +49,7 @@ pub use hierarchical::{
     FineClusters, HierarchicalSuperKMeans, HierarchicalSuperKMeansConfig,
     HierarchicalSuperKMeansIterationStats, HierarchicalSuperKMeansResult, MesoPartition,
 };
-pub use matrix::{Matrix, MatrixChunks, Vectors};
+pub use matrix::{Matrix, MatrixChunks, MatrixMut, Vectors};
 pub use parallelism::{Exec, Parallelism};
 /// The Rayon this crate is built against, for the pool behind
 /// [`Parallelism::Pool`]. Build it with `superkmeans::rayon::ThreadPoolBuilder`

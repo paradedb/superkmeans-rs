@@ -7,7 +7,10 @@
 //! Balance comes from each split reviving its own undersized clusters
 //! (`use_aggressive_split`).
 //!
-//! Splits permute rows in place, so peak memory is one copy of the training set.
+//! The meso split permutes rows in place. The first split of a meso cluster
+//! leaves its rows where they are, and each child it splits further is worked on
+//! in a copy of that child's rows. Peak memory is the training set and the
+//! children being split at the time.
 //!
 //! Data that doesn't fit in memory trains in two steps: [`HierarchicalSuperKMeans::train_meso`]
 //! streams the meso split over a [`Dataset`], and
@@ -134,12 +137,29 @@ impl FineClusters {
     }
 }
 
-/// A cluster produced by one split: a contiguous row range of the (permuted)
-/// training set and its centroid.
-struct Child {
+/// A group of rows one split produced.
+enum Child {
+    Leaf(Leaf),
+    /// The rows, as a range of the split's, of a group that has to split again.
+    Oversized(Range<usize>),
+}
+
+/// A finished cluster of at most `target_leaf_size` rows.
+struct Leaf {
+    /// Its rows, as a range of the ones it was split from.
     range: Range<usize>,
     centroid: Vec<f32>,
-    depth: usize,
+}
+
+/// A child of a meso cluster's first split on its way to leaves.
+struct Subtree<'a> {
+    /// Its rows, as positions in the meso cluster.
+    members: &'a [u32],
+    /// Its leaves in row order. Their ranges count from the subtree's first row.
+    leaves: Vec<Leaf>,
+    /// Input position of each row, in the order of `leaves`.
+    ids: Vec<u32>,
+    stats: HierarchicalSuperKMeansIterationStats,
 }
 
 /// Hierarchical k-means: a `⌈√K⌉` meso split, then repeated
@@ -222,8 +242,9 @@ impl HierarchicalSuperKMeans {
 
     /// Cluster one contiguous sample into fine clusters.
     ///
-    /// A borrowed [`Matrix`] is left unchanged. An owned [`Vectors`](crate::Vectors)
-    /// is rotated in place.
+    /// A [`Matrix`] is left unchanged. A [`MatrixMut`](crate::MatrixMut) or
+    /// [`Vectors`](crate::Vectors) is rotated in place, and what it holds
+    /// afterwards is unspecified.
     ///
     /// # Panics
     ///
@@ -235,10 +256,9 @@ impl HierarchicalSuperKMeans {
                 "hierarchical train needs one contiguous block; stream with train_meso and train_meso_cluster"
             );
         };
-        self.with_rows(block, |rows, scratch, exec| {
+        self.with_rows(block, |rows, exec| {
             let mut iteration_stats = HierarchicalSuperKMeansIterationStats::default();
-            let (centroids, cluster_sizes) =
-                self.cluster(rows, scratch, &mut iteration_stats, exec);
+            let (centroids, cluster_sizes) = self.cluster(rows, &mut iteration_stats, exec);
 
             if self.skm.config().verbose {
                 println!(
@@ -261,7 +281,7 @@ impl HierarchicalSuperKMeans {
     fn with_rows<R: Send>(
         &self,
         block: Contiguous<'_>,
-        body: impl FnOnce(&mut Subset<'_>, &mut PartitionScratch, Exec) -> R + Send,
+        body: impl FnOnce(&mut Subset<'_>, Exec) -> R + Send,
     ) -> R {
         let d = self.skm.d();
         let n = block.as_matrix().n();
@@ -278,7 +298,7 @@ impl HierarchicalSuperKMeans {
                     norms: &mut norms,
                     ids: &mut ids,
                 };
-                body(&mut rows, &mut PartitionScratch::new(n, d), exec)
+                body(&mut rows, exec)
             })
         })
     }
@@ -305,8 +325,9 @@ impl HierarchicalSuperKMeans {
     /// \(\lceil\sqrt{K}\rceil\) meso clusters without holding them in memory,
     /// and group their scan positions by meso cluster.
     ///
-    /// Takes one pass to pick the starting centroids and one per meso
-    /// iteration ([`HierarchicalSuperKMeansConfig::iters_meso`]); none when
+    /// Takes one pass per meso iteration
+    /// ([`HierarchicalSuperKMeansConfig::iters_meso`]), and one before them to
+    /// pick the starting centroids unless [`Dataset::read_rows`] can; none when
     /// all `n` rows fit in one leaf. Feed each meso cluster's rows to
     /// [`Self::train_meso_cluster`] to finish the clustering.
     ///
@@ -316,8 +337,8 @@ impl HierarchicalSuperKMeans {
     ///
     /// # Panics
     ///
-    /// Panics if `n` is zero or exceeds `u32::MAX`, or if a pass yields other
-    /// than `n` rows.
+    /// Panics if `n` is zero or exceeds `u32::MAX`, or if `data` has other than
+    /// `n` rows.
     pub fn train_meso<D: Dataset + ?Sized>(
         &self,
         data: &mut D,
@@ -325,6 +346,9 @@ impl HierarchicalSuperKMeans {
     ) -> Result<MesoPartition, D::Error> {
         assert!(n > 0, "n must be positive");
         assert!(u32::try_from(n).is_ok(), "n must fit in u32");
+        if let Some(n_rows) = data.n_rows() {
+            assert_eq!(n_rows, n, "dataset has {n_rows} rows, expected {n}");
+        }
 
         let k_meso = self.meso_clusters(n);
         if k_meso < 2 {
@@ -360,9 +384,12 @@ impl HierarchicalSuperKMeans {
 
     /// Split one contiguous meso cluster into leaves of at most `target_leaf_size` rows.
     ///
-    /// A borrowed block is left unchanged, so the caller can write the original
-    /// vectors out in [`FineClusters::order`]. An owned [`Vectors`](crate::Vectors)
-    /// is rotated in place. Separate meso clusters can be trained in parallel.
+    /// A [`Matrix`] is left unchanged, so the caller can write the original
+    /// vectors out in [`FineClusters::order`]. A [`MatrixMut`](crate::MatrixMut) or
+    /// [`Vectors`](crate::Vectors) is rotated in place, and what it holds afterwards
+    /// is unspecified. Either way, each child of the first split that splits further
+    /// takes a copy of its rows. Separate meso clusters can be trained in parallel,
+    /// several in one buffer through a [`MatrixMut`](crate::MatrixMut) each.
     ///
     /// # Panics
     ///
@@ -373,26 +400,16 @@ impl HierarchicalSuperKMeans {
                 "train_meso_cluster needs one contiguous block; stream the meso split with train_meso"
             );
         };
-        self.with_rows(block, |rows, scratch, exec| {
+        self.with_rows(block, |rows, exec| {
             let n = rows.len();
-            let meso = Child {
-                range: 0..n,
-                centroid: self.leaf_centroid(rows.data, n),
-                depth: 0,
-            };
+            let meso = self.child(0..n, || {
+                self.leaf_centroid(rows.data.chunks_exact(self.skm.d()))
+            });
 
             let mut stats = HierarchicalSuperKMeansIterationStats::default();
             let mut centroids = Vec::new();
             let mut sizes = Vec::new();
-            self.split_to_leaves(
-                rows,
-                meso,
-                scratch,
-                &mut stats,
-                &mut centroids,
-                &mut sizes,
-                exec,
-            );
+            self.split_to_leaves(rows, meso, &mut stats, &mut centroids, &mut sizes, exec);
 
             let mut offsets = Vec::with_capacity(sizes.len() + 1);
             offsets.push(0);
@@ -412,21 +429,20 @@ impl HierarchicalSuperKMeans {
     ///
     /// Returns the fine centroids (rotated) and one size per cluster. Sizes sum
     /// to the sample length. Fine clusters come out grouped by meso cluster,
-    /// and `rows` ends up in the same order.
+    /// and the ids of `rows` end up in the same order.
     fn cluster(
         &self,
         rows: &mut Subset<'_>,
-        scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
         exec: Exec,
     ) -> (Vec<f32>, Vec<u32>) {
         assert!(rows.len() > 0, "cluster requires a non-empty sample");
         let mut centroids = Vec::new();
         let mut sizes = Vec::new();
-        let meso_children = self.split_meso(rows, scratch, stats, exec);
+        let meso_children = self.split_meso(rows, stats, exec);
         stats.meso_clusters = meso_children.len();
         for meso in meso_children {
-            self.split_to_leaves(rows, meso, scratch, stats, &mut centroids, &mut sizes, exec);
+            self.split_to_leaves(rows, meso, stats, &mut centroids, &mut sizes, exec);
         }
         (centroids, sizes)
     }
@@ -438,87 +454,168 @@ impl HierarchicalSuperKMeans {
     fn split_meso(
         &self,
         rows: &mut Subset<'_>,
-        scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
         exec: Exec,
     ) -> Vec<Child> {
         let n = rows.len();
-        let k_meso = self.meso_clusters(n);
-        if k_meso < 2 {
-            return vec![Child {
+        let k = self.meso_clusters(n);
+        if k < 2 {
+            let centroid = self.leaf_centroid(rows.data.chunks_exact(self.skm.d()));
+            return vec![Child::Leaf(Leaf {
                 range: 0..n,
-                centroid: self.leaf_centroid(rows.data, n),
-                depth: 0,
-            }];
+                centroid,
+            })];
         }
-        self.split_node(rows, 0..n, k_meso, self.iters_meso, 0, scratch, stats, exec)
+        let mut scratch = PartitionScratch::new(n, rows.dim());
+        self.split_node(rows, 0..n, k, self.iters_meso, &mut scratch, stats, exec)
     }
 
     /// Split `meso` until every leaf has at most `target_leaf_size` rows, appending
     /// each leaf's centroid and size in row order, so the sizes' running sum
     /// gives each leaf's row range.
+    ///
+    /// The children of the first split share no row and no split depends on
+    /// another, so each child is taken to its leaves as a task of its own. The
+    /// leaves, and the stats of their runs, come out child by child.
+    ///
+    /// Only `ids` end up in the leaves' order: a child that splits again copies
+    /// its rows together, and a leaf's rows stay put.
     fn split_to_leaves(
         &self,
         rows: &mut Subset<'_>,
         meso: Child,
-        scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
         centroids: &mut Vec<f32>,
         sizes: &mut Vec<u32>,
         exec: Exec,
     ) {
-        let mut leaves = Vec::new();
-        let mut queue = VecDeque::from([meso]);
-        while let Some(node) = queue.pop_front() {
-            let k = self.fine_clusters(node.range.len());
-            if k < 2 {
-                if node.depth == 1 {
-                    stats.first_fine_leaves += 1;
-                }
-                leaves.push(node);
-                continue;
+        let range = match meso {
+            Child::Leaf(leaf) => {
+                sizes.push(leaf.range.len() as u32);
+                centroids.extend(leaf.centroid);
+                return;
             }
-            if node.depth == 0 {
-                stats.first_fine_splits += 1;
-                stats.first_fine_clusters_requested += k;
-            } else {
-                stats.resplit_nodes += 1;
-            }
-            let children = self.split_node(
-                rows,
-                node.range,
-                k,
-                self.iters_fine,
-                node.depth + 1,
-                scratch,
-                stats,
-                exec,
-            );
-            if node.depth > 0 {
-                stats.resplit_children += children.len();
-            }
-            queue.extend(children);
+            Child::Oversized(range) => range,
+        };
+        let (n, d) = (range.len(), self.skm.d());
+        let k = self.fine_clusters(n);
+        stats.first_fine_splits += 1;
+        stats.first_fine_clusters_requested += k;
+        let rows = rows.slice(range);
+        let run = self
+            .skm
+            .train_rotated(rows.data, rows.norms, k, self.iters_fine, exec);
+        stats.local_runs.extend(run.stats);
+        let (split_centroids, assignments) = (run.horizontal_centroids, run.assignments);
+        let (mut offsets, order) = group_by_assignment(&assignments, k);
+        // The clustering collapsed onto one cluster; bisect so every split makes
+        // progress.
+        let bisected = offsets.len() < 3;
+        if bisected {
+            stats.bisected_nodes += 1;
+            offsets = vec![0, (n / 2).clamp(1, n - 1), n];
         }
 
-        // The queue finishes small children before their larger siblings'
-        // descendants, so leaves come off it out of row order.
-        leaves.sort_unstable_by_key(|leaf| leaf.range.start);
-        for leaf in leaves {
-            sizes.push(leaf.range.len() as u32);
-            centroids.extend(leaf.centroid);
+        let mut subtrees: Vec<Subtree<'_>> = offsets
+            .windows(2)
+            .map(|bounds| Subtree {
+                members: &order[bounds[0]..bounds[1]],
+                leaves: Vec::new(),
+                ids: Vec::new(),
+                stats: HierarchicalSuperKMeansIterationStats::default(),
+            })
+            .collect();
+        exec.tasks(&mut subtrees).for_each(|subtree| {
+            let members = subtree.members;
+            let child = self.child(0..members.len(), || {
+                if bisected {
+                    self.leaf_centroid(
+                        members
+                            .iter()
+                            .map(|&row| &rows.data[row as usize * d..][..d]),
+                    )
+                } else {
+                    let cluster = assignments[members[0] as usize] as usize;
+                    split_centroids[cluster * d..(cluster + 1) * d].to_vec()
+                }
+            });
+            match child {
+                Child::Leaf(leaf) => {
+                    subtree.stats.first_fine_leaves += 1;
+                    subtree.leaves.push(leaf);
+                    subtree.ids = members.iter().map(|&row| rows.ids[row as usize]).collect();
+                }
+                Child::Oversized(_) => {
+                    let mut child = OwnedSubset::gather(&rows, members);
+                    subtree.leaves = self.split_child(&mut child.rows(), &mut subtree.stats, exec);
+                    subtree.ids = child.ids;
+                }
+            }
+        });
+
+        let mut ids = rows.ids.iter_mut();
+        for subtree in subtrees {
+            for leaf in subtree.leaves {
+                sizes.push(leaf.range.len() as u32);
+                centroids.extend(leaf.centroid);
+            }
+            // The subtree's ids lead, so the zip ends before taking a slot of the
+            // next one.
+            for (subtree_id, id) in subtree.ids.into_iter().zip(ids.by_ref()) {
+                *id = subtree_id;
+            }
+            stats.local_runs.extend(subtree.stats.local_runs);
+            stats.first_fine_leaves += subtree.stats.first_fine_leaves;
+            stats.resplit_nodes += subtree.stats.resplit_nodes;
+            stats.resplit_children += subtree.stats.resplit_children;
+            stats.bisected_nodes += subtree.stats.bisected_nodes;
         }
+    }
+
+    /// The leaves, in row order, of the first split's oversized child that owns
+    /// `rows`.
+    ///
+    /// Its runs take `exec` too, so that threads out of children help with one
+    /// much larger than the rest, as rows that repeat make it: a split that
+    /// cannot tell them apart bisects, which leaves two children to share.
+    fn split_child(
+        &self,
+        rows: &mut Subset<'_>,
+        stats: &mut HierarchicalSuperKMeansIterationStats,
+        exec: Exec,
+    ) -> Vec<Leaf> {
+        let mut scratch = PartitionScratch::new(rows.len(), rows.dim());
+        let mut leaves = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(0..rows.len());
+        while let Some(range) = queue.pop_front() {
+            let k = self.fine_clusters(range.len());
+            let children =
+                self.split_node(rows, range, k, self.iters_fine, &mut scratch, stats, exec);
+            stats.resplit_nodes += 1;
+            stats.resplit_children += children.len();
+            for child in children {
+                match child {
+                    Child::Leaf(leaf) => leaves.push(leaf),
+                    Child::Oversized(range) => queue.push_back(range),
+                }
+            }
+        }
+
+        // Smaller children become leaves before their larger siblings'
+        // descendants, so leaves come out of row order.
+        leaves.sort_unstable_by_key(|leaf| leaf.range.start);
+        leaves
     }
 
     /// Cluster `range` into `k` groups and permute its rows so each group is
     /// contiguous. Returns the non-empty groups.
-    #[allow(clippy::too_many_arguments)]
     fn split_node(
         &self,
         rows: &mut Subset<'_>,
         range: Range<usize>,
         k: usize,
         iters: u32,
-        child_depth: usize,
         scratch: &mut PartitionScratch,
         stats: &mut HierarchicalSuperKMeansIterationStats,
         exec: Exec,
@@ -541,18 +638,25 @@ impl HierarchicalSuperKMeans {
             .filter(|(_, bounds)| bounds[1] > bounds[0])
             .map(|(cluster, bounds)| {
                 let (start, end) = (bounds[0], bounds[1]);
-                let centroid = if repaired {
-                    self.leaf_centroid(&node.data[start * d..end * d], end - start)
-                } else {
-                    split_centroids[cluster * d..(cluster + 1) * d].to_vec()
-                };
-                Child {
-                    range: range.start + start..range.start + end,
-                    centroid,
-                    depth: child_depth,
-                }
+                self.child(range.start + start..range.start + end, || {
+                    if repaired {
+                        self.leaf_centroid(node.data[start * d..end * d].chunks_exact(d))
+                    } else {
+                        split_centroids[cluster * d..(cluster + 1) * d].to_vec()
+                    }
+                })
             })
             .collect()
+    }
+
+    /// The child that covers `range`. Only a leaf takes its `centroid`.
+    fn child(&self, range: Range<usize>, centroid: impl FnOnce() -> Vec<f32>) -> Child {
+        if self.fine_clusters(range.len()) < 2 {
+            let centroid = centroid();
+            Child::Leaf(Leaf { range, centroid })
+        } else {
+            Child::Oversized(range)
+        }
     }
 
     /// How many meso clusters a sample of `n` points should start with.
@@ -577,14 +681,14 @@ impl HierarchicalSuperKMeans {
         if k < 2 { 0 } else { k }
     }
 
-    /// Mean of `data`, on the unit sphere when angular distance is on.
+    /// Mean of `rows`, on the unit sphere when angular distance is on.
     ///
     /// A split that actually runs k-means normalizes its centroids itself.
     /// A group that already fits in one leaf, or a bisect after a collapsed
     /// split, never gets there, so the mean has to be normalized here.
-    fn leaf_centroid(&self, data: &[f32], n: usize) -> Vec<f32> {
+    fn leaf_centroid<'a>(&self, rows: impl ExactSizeIterator<Item = &'a [f32]>) -> Vec<f32> {
         let d = self.skm.d();
-        let mut centroid = mean_rows(data, n, d);
+        let mut centroid = mean_rows(rows, d);
         if self.skm.config().angular {
             normalize_rows_l2_sequential(&mut centroid, 1, d);
         }
@@ -592,16 +696,15 @@ impl HierarchicalSuperKMeans {
     }
 }
 
-/// Mean of `n` contiguous row-major vectors of length `d`.
-fn mean_rows(data: &[f32], n: usize, d: usize) -> Vec<f32> {
-    debug_assert_eq!(data.len(), n * d);
+/// Mean of some vectors of length `d`.
+fn mean_rows<'a>(rows: impl ExactSizeIterator<Item = &'a [f32]>, d: usize) -> Vec<f32> {
+    let inv = 1.0 / rows.len() as f32;
     let mut centroid = vec![0.0_f32; d];
-    for row in data.chunks_exact(d) {
+    for row in rows {
         for (acc, v) in centroid.iter_mut().zip(row) {
             *acc += v;
         }
     }
-    let inv = 1.0 / n as f32;
     for v in &mut centroid {
         *v *= inv;
     }
@@ -760,9 +863,41 @@ impl Subset<'_> {
     }
 }
 
-/// Buffers shared by every in-place partition.
-///
-/// One set sized for the full sample suffices: only one partition runs at a time.
+/// Rows of a [`Subset`] copied into buffers of their own.
+struct OwnedSubset {
+    data: Vec<f32>,
+    norms: Vec<f32>,
+    ids: Vec<u32>,
+}
+
+impl OwnedSubset {
+    /// The rows of `parent` at `positions`, in that order.
+    fn gather(parent: &Subset<'_>, positions: &[u32]) -> Self {
+        let d = parent.dim();
+        let mut owned = Self {
+            data: Vec::with_capacity(positions.len() * d),
+            norms: Vec::with_capacity(positions.len()),
+            ids: Vec::with_capacity(positions.len()),
+        };
+        for row in positions.iter().map(|&row| row as usize) {
+            owned.data.extend_from_slice(&parent.data[row * d..][..d]);
+            owned.norms.push(parent.norms[row]);
+            owned.ids.push(parent.ids[row]);
+        }
+        owned
+    }
+
+    fn rows(&mut self) -> Subset<'_> {
+        Subset {
+            data: &mut self.data,
+            norms: &mut self.norms,
+            ids: &mut self.ids,
+        }
+    }
+}
+
+/// Buffers for the in-place partitions of one set of rows, which run one at a
+/// time.
 struct PartitionScratch {
     /// Destination row of each row, i.e. the permutation being applied.
     dest: Vec<u32>,
@@ -789,7 +924,7 @@ impl PartitionScratch {
 mod tests {
     use super::*;
     use crate::utils::make_blobs;
-    use crate::{IterDataset, Parallelism};
+    use crate::{IterDataset, MatrixMut, Parallelism, Vectors};
 
     fn assert_close(got: &[f32], expected: &[f32]) {
         assert_eq!(got.len(), expected.len());
@@ -1176,6 +1311,28 @@ mod tests {
         assert_eq!(first.centroids, second.centroids);
     }
 
+    /// Training in the caller's buffer makes the clusters training on a copy does.
+    #[test]
+    fn a_meso_cluster_trains_the_same_in_place() {
+        let (n, d) = (3_000usize, 32usize);
+        let data = make_blobs(n, d, 40, true, 1.0, 10.0, 42);
+        for rotated in [false, true] {
+            let mut config = config(32);
+            config.base.data_already_rotated = rotated;
+            let model = HierarchicalSuperKMeans::with_config(d, config);
+            let copied = model.train_meso_cluster(&mut Matrix::new(&data, n, d));
+            let mut lent = data.clone();
+            for in_place in [
+                model.train_meso_cluster(&mut MatrixMut::new(&mut lent, n, d)),
+                model.train_meso_cluster(&mut Vectors::new(data.clone(), d)),
+            ] {
+                assert_eq!(in_place.centroids, copied.centroids);
+                assert_eq!(in_place.offsets, copied.offsets);
+                assert_eq!(in_place.order, copied.order);
+            }
+        }
+    }
+
     #[test]
     fn partition_groups_rows_and_keeps_the_arrays_in_lockstep() {
         let (n, d, k) = (9usize, 2usize, 3usize);
@@ -1258,47 +1415,6 @@ mod tests {
     #[test]
     fn leaves_are_emitted_in_row_order() {
         let (n, d) = (3_000usize, 16usize);
-        let mut data = make_blobs(n, d, 12, true, 1.0, 5.0, 5);
-        let mut cfg = config(40);
-        cfg.base.data_already_rotated = true;
-        let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
-
-        let mut norms = squared_norms(&data, n, d, Exec::Sequential);
-        let mut ids: Vec<u32> = (0..n as u32).collect();
-        let mut rows = Subset {
-            data: &mut data,
-            norms: &mut norms,
-            ids: &mut ids,
-        };
-        let mut scratch = PartitionScratch::new(n, d);
-        let (centroids, sizes) = kmeans.cluster(
-            &mut rows,
-            &mut scratch,
-            &mut HierarchicalSuperKMeansIterationStats::default(),
-            Exec::Sequential,
-        );
-
-        let mut start = 0usize;
-        let mut total = 0.0f64;
-        for (leaf, &size) in sizes.iter().enumerate() {
-            let c = &centroids[leaf * d..(leaf + 1) * d];
-            for x in data[start * d..(start + size as usize) * d].chunks_exact(d) {
-                total += x.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() as f64;
-            }
-            start += size as usize;
-        }
-        let distortion = total / n as f64;
-        assert!(
-            distortion < 0.5,
-            "rows are far from the centroid of the leaf they sit in: {distortion}"
-        );
-    }
-
-    /// Every split permutes `ids` with the rows, so after clustering each row
-    /// must still be the input row its id names, and the ids a permutation.
-    #[test]
-    fn cluster_keeps_ids_with_their_rows() {
-        let (n, d) = (3_000usize, 16usize);
         let input = make_blobs(n, d, 12, true, 1.0, 5.0, 5);
         let mut cfg = config(40);
         cfg.base.data_already_rotated = true;
@@ -1312,21 +1428,56 @@ mod tests {
             norms: &mut norms,
             ids: &mut ids,
         };
-        let mut scratch = PartitionScratch::new(n, d);
+        let (centroids, sizes) = kmeans.cluster(
+            &mut rows,
+            &mut HierarchicalSuperKMeansIterationStats::default(),
+            Exec::Sequential,
+        );
+
+        let mut start = 0usize;
+        let mut total = 0.0f64;
+        for (leaf, &size) in sizes.iter().enumerate() {
+            let c = &centroids[leaf * d..(leaf + 1) * d];
+            for &id in &ids[start..start + size as usize] {
+                let x = &input[id as usize * d..][..d];
+                total += x.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() as f64;
+            }
+            start += size as usize;
+        }
+        let distortion = total / n as f64;
+        assert!(
+            distortion < 0.5,
+            "rows are far from the centroid of the leaf they sit in: {distortion}"
+        );
+    }
+
+    /// Every split reorders `ids`: none may be lost or doubled on the way.
+    #[test]
+    fn cluster_keeps_every_id() {
+        let (n, d) = (3_000usize, 16usize);
+        let mut data = make_blobs(n, d, 12, true, 1.0, 5.0, 5);
+        let mut cfg = config(40);
+        cfg.base.data_already_rotated = true;
+        let kmeans = HierarchicalSuperKMeans::with_config(d, cfg);
+
+        let mut norms = squared_norms(&data, n, d, Exec::Sequential);
+        let mut ids: Vec<u32> = (0..n as u32).collect();
+        let mut rows = Subset {
+            data: &mut data,
+            norms: &mut norms,
+            ids: &mut ids,
+        };
         let (_, sizes) = kmeans.cluster(
             &mut rows,
-            &mut scratch,
             &mut HierarchicalSuperKMeansIterationStats::default(),
             Exec::Sequential,
         );
 
         assert_eq!(sizes.iter().sum::<u32>() as usize, n);
         let mut seen = vec![false; n];
-        for (row, &id) in ids.iter().enumerate() {
-            let id = id as usize;
-            assert!(!seen[id], "id {id} appears twice");
-            seen[id] = true;
-            assert_eq!(data[row * d..(row + 1) * d], input[id * d..(id + 1) * d]);
+        for id in ids {
+            assert!(!seen[id as usize], "id {id} appears twice");
+            seen[id as usize] = true;
         }
     }
 
